@@ -87,11 +87,27 @@ public:
     RouteChanges(const RouteChanges&) = delete;
     RouteChanges& operator=(const RouteChanges&) = delete;
     bool add(const MIB_IPFORWARD_ROW2& row);
+    // Reconcile owned host exceptions: add replacements before removing old
+    // paths, retain failed removals, and never adopt/delete external routes.
+    void replace_created(std::span<const MIB_IPFORWARD_ROW2> desired);
+    bool owns(const MIB_IPFORWARD_ROW2& row) const;
     void set_metric(const MIB_IPFORWARD_ROW2& original, ULONG metric);
     // Normalize only our still-applied metric edits for invariant comparisons.
     ULONG original_metric(const MIB_IPFORWARD_ROW2& row) const;
     std::vector<std::string> original_defaults(NET_IFINDEX exclude) const;
 };
+// Valid, operational external-interface candidates. Selection is separated
+// from native enumeration for deterministic tests without routes or traffic.
+struct ExternalRoute {
+    MIB_IPFORWARD_ROW2 row{};
+    Endpoint source;
+    ULONG interface_metric = 0;
+};
+std::optional<RoutePath> select_external_route(Endpoint destination, std::span<const ExternalRoute> candidates,
+    NET_LUID excluded, const RouteChanges& metrics, const RouteChanges& bypasses, const Outbound* preferred = nullptr);
+std::optional<RoutePath> find_external_route(Endpoint destination, NET_LUID excluded,
+    const RouteChanges& metrics, const RouteChanges& bypasses, const Outbound* preferred = nullptr);
+bool same_outbound_path(const Outbound& left, const Outbound& right) noexcept;
 class Adapter {
     WintunLogger logger_;
     NetworkProfiles profiles_;
@@ -126,16 +142,22 @@ public:
     std::span<uint8_t> allocate_send(size_t size);
     void commit_send(std::span<uint8_t> packet);
     void assert_default(ADDRESS_FAMILY family = AF_INET) const;
+    // Low-priority mode only; keep new active defaults ahead of Wintun.
+    void raise_interface_metric(ULONG metric);
     void track_network_profiles() { profiles_.capture(luid); }
 };
 class Routes {
-    const Adapter& adapter_;
-    const Outbound& outbound_;
+    Adapter& adapter_;
+    Outbound outbound_;
     bool proxy_preserved_ = false;
+    // Destruction order matters: remove defaults/restore metrics BEFORE hosts.
+    RouteChanges bypasses_;
+    RouteChanges overrides_;
     RouteChanges changes_;
     void prefer_over_existing(ADDRESS_FAMILY family);
+    void refresh_priority();
 public:
-    Routes(const Adapter& adapter, const Outbound& outbound) : adapter_(adapter), outbound_(outbound) {}
+    Routes(Adapter& adapter, const Outbound& outbound) : adapter_(adapter), outbound_(outbound) {}
     ~Routes() = default;
     Routes(const Routes&) = delete;
     Routes& operator=(const Routes&) = delete;
@@ -143,7 +165,10 @@ public:
     void preserve_route(const RoutePath& original);
     void preserve_proxy_route();
     void add_default(ADDRESS_FAMILY family = AF_INET);
-    std::vector<std::string> original_defaults() const { return changes_.original_defaults(adapter_.index); }
+    // Only call in response to a native network-change completion. A missing
+    // external path leaves existing exceptions intact and suspends the bridge.
+    std::optional<Outbound> refresh(std::span<const Endpoint> bypass_addresses);
+    std::vector<std::string> original_defaults() const { return overrides_.original_defaults(adapter_.index); }
 };
 // Select the outgoing interface and bind an explicit, non-wildcard source IP.
 void bind_to_adapter(SOCKET socket, NET_IFINDEX index, Endpoint source);

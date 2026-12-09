@@ -89,7 +89,22 @@ a numeric interface zone, for example `[fe80::1%12]:1080`.
 
 With `--default-route`, proxy hostname changes take effect after restarting the
 application. Without it, new connections use system name resolution again.
-Restart the application if the outbound network interface changes.
+
+### Network changes
+
+The application automatically reselects the outbound interface and source after
+Windows reports interface, IP-address or route changes. There is **no periodic
+network polling or retry timer**. The Wintun adapter and its IP addresses stay
+unchanged. If the outbound path changes, existing TCP connections are closed and
+UDP associations are discarded; applications must reconnect or send again.
+Notifications that leave the path unchanged do not reset connections.
+
+If there is no external route to the selected proxy IP, or to a requested bypass
+host, the bridge stops opening SOCKS connections and waits for the next Windows
+network notification. It never uses its own Wintun route as the proxy path and
+never falls back to direct target connections. A reachable route does not prove
+that the SOCKS server is available. The selected proxy IP remains the startup
+anchor; `--default-route` does not re-resolve its hostname during recovery.
 
 ### Authentication
 

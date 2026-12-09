@@ -156,6 +156,29 @@ void test_socket_notifications(const std::function<void(bool, const char*)>& che
         check(WaitForSingleObject(delayed_stop.value, 0) == WAIT_OBJECT_0 && ws::now_ms() - stop_before < 2000,
             "a future stop event wakes the same IOCP without a polling thread");
     }
+    {
+        Event network_input, network_stop, network_event;
+        ws::SocketNotifications external(network_input.value, network_stop.value, {}, network_event.value);
+        check(!external.take_network_change(), "network recovery is not scheduled by ordinary event-loop maintenance");
+        std::jthread signal([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            SetEvent(network_event.value);
+        });
+        const auto before = ws::now_ms();
+        external.wait(5000);
+        check(ws::now_ms() - before < 2000 && external.take_network_change() && !external.take_network_change(),
+            "a native-style network event wakes the IOCP directly and schedules one recovery, without a timer");
+        signal.join(); ResetEvent(network_event.value);
+        external.wait(0);
+        (void)external.take_network_change(); // a duplicate completion is harmless
+        std::jthread again([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            SetEvent(network_event.value);
+        });
+        external.wait(5000);
+        check(external.take_network_change(), "network wait rearms for a later outage/recovery notification");
+        again.join(); ResetEvent(network_event.value);
+    }
     SetEvent(input.value);
     auto before = ws::now_ms();
     notifications.wait(5000);

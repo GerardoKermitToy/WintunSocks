@@ -1,3 +1,4 @@
+#include "network_changes.hpp"
 #include "bridge.hpp"
 #include "selftest.hpp"
 #include "shutdown.hpp"
@@ -55,6 +56,9 @@ Requires Administrator, SOCKS5 over IPv4/IPv6, matching wintun.dll beside the ex
 Proxy accepts DNS names, IPv4:PORT and [IPv6]:PORT (optional numeric %scope).
 With --default-route the proxy IP is resolved once, before Wintun, and pinned.
 Otherwise each new TCP connection / UDP association uses a system lookup (normal OS cache).
+External interface/address/route notifications recover the proxy path without polling.
+The adapter/IPs stay stable; a changed path closes old flows, and new flows use the new path.
+Without an external proxy/bypass path, wait for another Windows network notification.
 Adapter addresses are host-only: IPv4 /32 and optional IPv6 /128.
 Normally on-link defaults have LOWER priority than existing defaults.
 --default-route temporarily raises conflicting default metrics and restores them on exit.
@@ -221,7 +225,8 @@ int run_application(int argc, char** argv) {
             " effective=" + std::to_string(uint64_t(adapter.default_route_metric) + adapter.interface_metric) +
             "; SkipAsSource=" + source_policy + ". Ctrl+C to stop.");
         stop.check();
-        ws::Bridge bridge(adapter, options.proxy, outbound, stop_event);
+        ws::NetworkChanges network_changes(adapter.luid);
+        ws::Bridge bridge(adapter, options.proxy, outbound, stop_event, network_changes.event());
         stop.publish_completed();
         ws::log("Completed event: " + ws::utf8(ws::completed_event_name(adapter.name)) + " (signaled)");
         std::atomic<bool> tests_done = false;
@@ -230,6 +235,19 @@ int run_application(int argc, char** argv) {
         const auto end = options.seconds ? ws::now_ms() + uint64_t(options.seconds) * 1000 : 0;
         try {
             while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0 && !tests_done.load()) {
+                if (bridge.take_network_change() && network_changes.consume()) {
+                    try {
+                        const auto path = routes.refresh(options.adapter.bypass_addresses);
+                        if (bridge.set_outbound(path)) {
+                            if (path) ws::log("Network recovered: SOCKS5 " + path->proxy.str() + " via ifIndex=" +
+                                std::to_string(path->index) + " source=" + path->source.ip());
+                            else ws::log("Network unavailable: waiting for Windows network notifications");
+                        }
+                    } catch (const std::exception& e) {
+                        bridge.set_outbound(std::nullopt);
+                        ws::log(std::string("Network recovery pending: ") + e.what());
+                    }
+                }
                 bridge.step();
                 adapter.track_network_profiles();
                 const auto now = ws::now_ms();
@@ -241,23 +259,13 @@ int run_application(int argc, char** argv) {
         interrupted = stop.requested();
         SetEvent(stop_event);
         if (tester.joinable()) tester.join();
-        // Network services/routes may already be disappearing at logoff.
-        // Do not let diagnostic checks delay removal of our own resources.
-        ws::check_unless_shutting_down([&] {
-            adapter.assert_default();
-            if (adapter.ipv6) adapter.assert_default(AF_INET6);
-            for (const auto& path : bypasses) path.assert_preserved();
-            if (before != routes.original_defaults()) throw std::runtime_error("Existing default routes changed during execution");
-        });
+        // External routes and addresses may legitimately change during a run.
+        // Cleanup uses only the ownership journals, never the startup snapshot.
         stats = bridge.metrics();
         print_metrics(stats);
     }
     if (interrupted || ws::shutdown_cleanup_deadline()) return 0;
-    ws::check_unless_shutting_down([&] {
-        if (before != ws::default_routes()) throw std::runtime_error("Default routes changed during execution (possibly an external network change)");
-    });
-    if (ws::shutdown_cleanup_deadline()) return 0;
-    ws::log("[PASS] Original default routes restored; temporary adapter/routes removed.");
+    ws::log("Shutdown cleanup finished; external network changes were preserved.");
     if (options.self_test) {
         const bool through_proxy = stats.tcp_connected >= 2 && stats.tcp_up > 0 && stats.tcp_down > 0 && stats.udp_associations > 0 && stats.udp_up >= 5 && stats.udp_down >= 5;
         const bool ipv6_through_proxy = !options.adapter.ipv6 || (stats.tcp6_connected >= 2 && stats.tcp6_up > 0 && stats.tcp6_down > 0 &&

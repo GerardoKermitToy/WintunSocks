@@ -118,9 +118,48 @@ Before creating Wintun, the application resolves the proxy and selects its
 original outbound interface and source address. With `--default-route`, that
 proxy IP is pinned for the run. Without it, every new TCP CONNECT or UDP
 ASSOCIATE control connection performs a cancellable system lookup, using normal
-OS caching and system result order. The connections remain bound to the original
-outbound interface; separate UDP relay addresses also use that interface.
-Restart if the outbound interface changes.
+OS caching and system result order. Each connection and its separate UDP relay
+remain bound to the selected external interface and source for their lifetime.
+Native network-change notifications can reselect that path for new connections.
+
+### Event-driven network recovery
+
+`NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` and `NotifyRouteChange2`
+subscribe to both IP families. Their callbacks only signal an owned event; a
+thread-pool wait posts a dedicated completion to the bridge's existing IOCP.
+Recovery runs on the main thread only after that completion. There is no network
+poll interval, retry timer, periodic route check or network-monitor thread. The
+existing lwIP/flow-maintenance deadlines do not invoke recovery. One initial
+notification closes the setup/subscription race. Wintun's own interface/address/
+route notifications are ignored; other bursts coalesce without a debounce timer.
+
+Selection excludes this Wintun interface and still-owned host exceptions, and
+compares external longest prefixes and original effective route metrics, undoing
+only this run's still-applied default overrides for that comparison. It keeps the
+current path on equal-cost ties. Newly created host exceptions precede removal of
+obsolete owned ones. Pre-existing or externally modified host routes are never
+adopted or deleted. New conflicting physical defaults receive the same journaled
+RouteMetric override as during startup. Low-priority mode can increase only its
+own Wintun InterfaceMetric to remain below new active defaults.
+
+The adapter, addresses, instance mutex and readiness/stop event handles stay
+stable. A changed interface, source, next hop or interface identity retires old
+TCP/UDP flows on the main thread, preserving IOCP key ownership through REMOVE.
+TCP clients must reconnect; queued UDP payloads are not replayed. Unchanged paths
+retain existing flows. Missing external proxy/bypass paths suspend new SOCKS
+connections until another native notification arrives; the Wintun route is never
+an external candidate. A route proves reachability at the routing level, not
+SOCKS-server health. The startup proxy IP remains the recovery anchor, including
+when ordinary new connections resolve its name again; preferred-default mode
+still pins its IP for the entire run. Scoped IPv6 proxies remain tied to their
+explicit scope. Readiness continues to mean completed initialization, not live
+network health.
+
+Shutdown joins the event wait and native notification callbacks before closing
+their event/context. Route cleanup removes owned tunnel routes first, restores
+still-applied default-metric edits next, and finally removes owned host
+exceptions. Legitimate external network changes are not compared against or
+restored from the startup routing snapshot.
 
 SOCKS and UDP relay transport independently support IPv4 and IPv6. Relay
 hostnames use asynchronous system resolution under the 15-second handshake
@@ -134,7 +173,9 @@ name-registration settings are changed. Requested IP bindings stay enabled;
 NetBIOS, DNS registration, LLMNR, mDNS and optional non-IP bindings are disabled.
 Other interfaces, global services and firewall rules are not modified.
 
-Without `--default-route`, default metrics are chosen once at startup:
+Without `--default-route`, initial default metrics are chosen at startup.
+Network-change recovery may subsequently raise only Wintun's InterfaceMetric;
+the owned default RouteMetrics and other interfaces remain unchanged:
 
 ```text
 M = max(5000,

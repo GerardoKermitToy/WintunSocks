@@ -220,4 +220,105 @@ void test_routes(const std::function<void(bool, const char*)>& check) {
         }
         check(fake.rows[0].Metric == 0, "repeated edits are restored in reverse order");
     }
+    {
+        FakeRoutes fake; fake.rows = {host4}; // pre-existing route must survive
+        const auto first = route(false, 8, 42, true), next = route(false, 9, 42, true);
+        {
+            ws::RouteChanges hosts(fake.api());
+            hosts.replace_created(std::array{host4, first});
+            check(!hosts.owns(host4) && hosts.owns(first), "recovery never adopts a pre-existing matching host exception");
+            fake.events.clear();
+            hosts.replace_created(std::array{host4, first});
+            check(fake.events.empty(), "unchanged network notifications do not churn host routes");
+            hosts.replace_created(std::array{host4, next});
+            check(fake.events == std::vector<std::string>{"add4:9", "del4:8"},
+                "network switch installs the new bypass before deleting the old owned bypass");
+        }
+        check(fake.rows.size() == 1 && same_key(fake.rows[0], host4), "recovery cleanup preserves external host exceptions");
+    }
+    {
+        FakeRoutes fake;
+        ws::RouteChanges hosts(fake.api()); hosts.add(host4);
+        const auto next4 = route(false, 8, 42, true);
+        fake.fail_create = fake.creates + 2;
+        throws([&] { hosts.replace_created(std::array{next4, host6}); }, "partial replacement creation failure propagates");
+        check(fake.rows.size() == 1 && hosts.owns(fake.rows[0]) && same_key(fake.rows[0], host4),
+            "failed replacement creation rolls back new paths without deleting the old bypass");
+        fake.fail_create = 0; fake.fail_remove = fake.removes + 1;
+        throws([&] { hosts.replace_created(std::array{next4}); }, "old bypass deletion failure propagates");
+        check(fake.rows.size() == 2 && hosts.owns(host4) && hosts.owns(next4),
+            "failed deletion retains journal ownership of old and replacement paths");
+        fake.fail_remove = 0;
+        hosts.replace_created(std::array{next4});
+        check(fake.rows.size() == 1 && same_key(fake.rows[0], next4), "a later native change can finish a partially applied replacement");
+    }
+    for (const bool protocol : {false, true}) {
+        FakeRoutes fake;
+        ws::RouteChanges hosts(fake.api()); hosts.add(host4);
+        if (protocol) fake.rows[0].Protocol = MIB_IPPROTO_LOCAL;
+        else fake.rows[0].Metric = 99;
+        check(!hosts.owns(fake.rows[0]), "externally changed host route is no longer treated as an owned routing exception");
+        hosts.replace_created({});
+        check(fake.rows.size() == 1 && fake.removes == 0, "network reconciliation preserves externally changed host metrics and owners");
+    }
+    {
+        FakeRoutes fake;
+        {
+            ws::RouteChanges hosts(fake.api()); hosts.add(host4);
+            fake.rows.clear();
+            hosts.replace_created(std::array{host4});
+            hosts.replace_created(std::array{host4});
+        }
+        check(fake.creates == 3 && fake.removes == 1, "recreated owned key replaces its stale journal entry without duplicate cleanup");
+    }
+    for (const bool ipv6 : {false, true}) {
+        FakeRoutes fake;
+        const auto first = route(ipv6, 7, 0), second = route(ipv6, 8, 0), own = route(ipv6, 99, 0);
+        fake.rows = {first, second};
+        ws::RouteChanges metrics(fake.api()), hosts(fake.api());
+        metrics.set_metric(second, 2);
+        auto host = route(ipv6, 7, 42, true); hosts.add(host);
+        const auto destination = addresses[ipv6 ? 1 : 0];
+        const auto source7 = ipv6 ? ws::Endpoint::v6(ws::parse_ipv6("2001:db8:7::8")) : ws::Endpoint{ws::parse_ipv4("192.0.2.7"), 0};
+        const auto source8 = ipv6 ? ws::Endpoint::v6(ws::parse_ipv6("2001:db8:8::8")) : ws::Endpoint{ws::parse_ipv4("192.0.2.8"), 0};
+        NET_LUID excluded{}; excluded.Value = 99;
+        std::vector<ws::ExternalRoute> candidates{{fake.rows[0], source7, 1}, {fake.rows[1], source8, 0}, {own, source7, 0}, {host, source7, 0}};
+        auto selected = ws::select_external_route(destination, candidates, excluded, metrics, hosts);
+        check(selected && selected->route.InterfaceIndex == 8 && selected->route.Metric == 0 && selected->source == source8,
+            "recovery excludes Wintun and owned host pins, and compares original external metrics in both IP families");
+        auto specific = route(ipv6, 9, 5000, true); specific.DestinationPrefix.PrefixLength = ipv6 ? 64 : 24;
+        candidates.push_back({specific, source7, 5000});
+        selected = ws::select_external_route(destination, candidates, excluded, metrics, hosts);
+        check(selected && selected->route.InterfaceIndex == 9, "external longest-prefix route wins before effective metric during recovery");
+        candidates = {{own, source7, 0}, {host, source7, 0}};
+        check(!ws::select_external_route(destination, candidates, excluded, metrics, hosts),
+            "loss of all external paths is offline, never a route back through Wintun or an obsolete owned bypass");
+        candidates = {{second, source8, 0}};
+        selected = ws::select_external_route(destination, candidates, excluded, metrics, hosts);
+        check(selected && selected->source == source8, "a later route event supplies the replacement interface and explicit source");
+        candidates[0].source = source7;
+        check(ws::select_external_route(destination, candidates, excluded, metrics, hosts)->source == source7,
+            "DHCP/source changes on the same interface are not cached across network events");
+        candidates[0].source = {};
+        check(!ws::select_external_route(destination, candidates, excluded, metrics, hosts), "recovery rejects wildcard and wrong-family sources");
+        const ws::Outbound outbound{destination, source8, 8, second};
+        candidates = {{first, source7, 0}, {fake.rows[1], source8, 0}};
+        check(ws::select_external_route(destination, candidates, excluded, metrics, hosts, &outbound)->route.InterfaceIndex == 8,
+            "equal-cost notifications preserve the current path instead of resetting flows on table-order changes");
+        candidates[1].interface_metric = 5;
+        check(ws::select_external_route(destination, candidates, excluded, metrics, hosts, &outbound)->route.InterfaceIndex == 7,
+            "current-path preference never defeats a strictly better external route");
+        auto changed = outbound; changed.route.Metric = 100;
+        check(ws::same_outbound_path(outbound, changed), "metric-only notifications preserve established flows");
+        changed.source = source7;
+        check(!ws::same_outbound_path(outbound, changed), "source-address replacement requires old flow retirement");
+        changed = outbound; changed.index = 7;
+        check(!ws::same_outbound_path(outbound, changed), "outbound-interface replacement requires old flow retirement");
+        changed = outbound; ++changed.route.InterfaceLuid.Value;
+        check(!ws::same_outbound_path(outbound, changed), "reused interface index with another LUID is a new path");
+        changed = outbound;
+        if (ipv6) ++changed.route.NextHop.Ipv6.sin6_scope_id;
+        else ++changed.route.NextHop.Ipv4.sin_addr.s_addr;
+        check(!ws::same_outbound_path(outbound, changed), "gateway or IPv6 zone replacement is a new path");
+    }
 }

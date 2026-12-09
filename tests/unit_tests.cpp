@@ -7,6 +7,7 @@
 void test_packet_filter(const std::function<void(bool, const char*)>& check);
 void test_pbuf_queue(const std::function<void(bool, const char*)>& check);
 void test_socket_notifications(const std::function<void(bool, const char*)>& check);
+void test_network_changes(const std::function<void(bool, const char*)>& check);
 void test_resolver(const std::function<void(bool, const char*)>& check);
 void test_routes(const std::function<void(bool, const char*)>& check);
 
@@ -196,6 +197,7 @@ int main() {
         test_packet_filter(check);
         test_pbuf_queue(check);
         test_socket_notifications(check);
+        test_network_changes(check);
         test_resolver(check);
         test_source_binding(false);
         test_source_binding(true);

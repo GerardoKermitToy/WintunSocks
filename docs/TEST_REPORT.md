@@ -1,6 +1,6 @@
 # Test report
 
-Checks were performed locally on Windows 11 x64 on 2026-12-07–2026-12-08.
+Checks were performed locally on Windows 11 x64 on 2026-12-07–2026-12-09.
 
 By default, this version requires an **explicit source IP bind**: the Wintun
 IPv4 address and optional IPv6 address have `SkipAsSource=true`.
@@ -11,6 +11,48 @@ proxy, and likewise sets `SkipAsSource=false`. The sections "Mandatory IP bindin
 new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
+
+## Event-driven network recovery (2026-12-09)
+
+Release and Debug builds completed with `/W4 /permissive-`; all seven CTest
+suites passed in each configuration. `python -I -W error::SyntaxWarning
+tests/local_proxy_tests.py` passed all nine fixture-helper tests.
+
+New deterministic checks cover native IPv4/IPv6 subscription settings, initial
+refresh, interface/address/route notifications, burst coalescing, ignoring own
+Wintun notifications, callback/consume races, partial-subscription cleanup and
+real read-only IP Helper subscription/cancellation. A delayed event wakes a
+blocking IOCP directly and can be rearmed. No test creates adapters or changes
+routes inside CTest.
+
+Injected route tests cover replacement-before-removal, unchanged-path stability,
+pre-existing and externally modified host preservation, partial addition/removal
+failures, retained ownership for later native-event recovery, and stale-key
+replacement. Candidate tests cover IPv4/IPv6 external longest-prefix/metric
+selection, normalization of still-applied overrides, exclusion of Wintun and
+owned host pins, no-route suspension, new interface/source selection, equal-cost
+current-path preference, and source/interface/LUID/gateway changes. Recovery is
+called only after its dedicated IOCP completion, never from the ordinary 250 ms
+lwIP/flow-maintenance pass; no network poll/retry/debounce timer was added.
+
+Two elevated loopback-only live regressions ran serially, each with eight flows
+per protocol, 1 MiB TCP per family, four UDP rounds and 0.25-second idle phases:
+
+- Release `wintun-socksw`, numeric IPv4 proxy, no authentication.
+- Debug `wintun-socks`, `localhost` proxy, username/password authentication.
+
+Both passed IPv4/IPv6 TCP bulk and half-close, UDP payload/order/bursts, ICMP
+control-failure delivery, graceful exit `0`, adapter/event removal and exact
+NetworkList cleanup. The silent Release build emitted no stdout/stderr. Artifacts
+are under `build/local-proxy-20261209-192918-net-recovery-release/` and
+`build/local-proxy-20261209-192924-net-recovery-debug/`.
+
+**Not live-verified:** physical Wi-Fi/Ethernet switching, real DHCP source
+replacement, sleep/resume and prolonged offline/reconnect operation. Those
+physical interfaces were not disabled, and no system-wide default-routing
+fixture was run. The live checks establish data-plane/cleanup regression safety,
+not end-to-end physical-network recovery; path changes are covered by injected
+unit tests. The selected startup proxy IP remains the recovery anchor.
 
 ## Reusable notification events and instance ownership (2026-12-08)
 

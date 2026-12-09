@@ -36,7 +36,7 @@ public:
         // This prevents stale completion keys and premature handle reuse.
         void reset() noexcept;
     };
-    SocketNotifications(HANDLE input, HANDLE stop, ResolverApi resolver_api = {});
+    SocketNotifications(HANDLE input, HANDLE stop, ResolverApi resolver_api = {}, HANDLE network = nullptr);
     ~SocketNotifications();
     SocketNotifications(const SocketNotifications&) = delete;
     SocketNotifications& operator=(const SocketNotifications&) = delete;
@@ -46,6 +46,8 @@ public:
     // queued node indices and joins no native DNS/socket operations.
     void maintenance() noexcept;
     bool has_ready() const;
+    // Set only by dequeuing the external event's IOCP completion, not a timer.
+    bool take_network_change();
     Resolver& resolver();
 };
 }

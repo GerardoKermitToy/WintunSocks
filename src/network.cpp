@@ -318,6 +318,37 @@ void Adapter::assert_default(ADDRESS_FAMILY family) const {
     }
     if (!found) throw std::runtime_error("Wintun default route is missing");
 }
+void Adapter::raise_interface_metric(ULONG metric) {
+    if (default_route || metric <= interface_metric) return;
+    std::array<MIB_IPINTERFACE_ROW, 2> original{};
+    const size_t count = ipv6 ? 2 : 1;
+    for (size_t i = 0; i < count; ++i) {
+        auto& row = original[i]; InitializeIpInterfaceEntry(&row);
+        row.Family = static_cast<ADDRESS_FAMILY>(i ? AF_INET6 : AF_INET); row.InterfaceLuid = luid;
+        const auto error = GetIpInterfaceEntry(&row);
+        if (error) fail("GetIpInterfaceEntry(network priority)", error);
+        if (row.Metric != interface_metric || row.UseAutomaticMetric)
+            throw std::runtime_error("Wintun interface metric changed externally");
+    }
+    size_t changed = 0;
+    try {
+        for (; changed < count; ++changed) {
+            auto row = original[changed]; row.Metric = metric;
+            const auto error = SetIpInterfaceEntry(&row);
+            if (error) fail("SetIpInterfaceEntry(network priority)", error);
+        }
+    } catch (...) {
+        while (changed) {
+            auto row = original[--changed];
+            if (GetIpInterfaceEntry(&row) == NO_ERROR && !row.UseAutomaticMetric && row.Metric == metric) {
+                row.Metric = original[changed].Metric;
+                (void)SetIpInterfaceEntry(&row);
+            }
+        }
+        throw;
+    }
+    interface_metric = metric;
+}
 void bind_to_adapter(SOCKET socket, NET_IFINDEX index, Endpoint source) {
     if (!index) throw std::runtime_error("Outgoing interface index must be nonzero");
     if (source.ipv6 ? source.address6 == Ipv6Address{} : source.address == INADDR_ANY)

@@ -131,7 +131,7 @@ struct Bridge::Impl {
     SocketNotifications notifications; // outlives all registered sockets
     std::array<uint8_t, 65535> packet_buffer; // shared by serialized TCP/UDP callbacks
     Bytes udp_send_buffer; // reusable contiguous Winsock fast-send buffer
-    bool work_remaining = false;
+    bool work_remaining = false, network_available = true;
     uint64_t next_maintenance = 0;
     netif interface{};
     tcp_pcb* listener = nullptr;
@@ -145,7 +145,7 @@ struct Bridge::Impl {
     IcmpRateLimiter icmp_limit;
     Metrics stats;
     std::string fatal;
-    Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop);
+    Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network);
     ~Impl();
     static err_t output(netif* iface, pbuf* packet, const ip4_addr_t*);
     static err_t output6(netif* iface, pbuf* packet, const ip6_addr_t*);
@@ -158,8 +158,8 @@ struct Bridge::Impl {
     void udp_service(UdpFlow& flow, short control_events, short socket_events);
     void step();
 };
-Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop)
-    : adapter(adapter), proxy(proxy), outbound(outbound), notifications(adapter.read_event(), stop) {
+Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network)
+    : adapter(adapter), proxy(proxy), outbound(outbound), notifications(adapter.read_event(), stop, {}, network) {
     lwip_init();
     ip4_addr_t address{adapter.address}, mask{htonl(prefix_mask(Adapter::ipv4_prefix_length))}, gateway{};
     if (!netif_add(&interface, &address, &mask, &gateway, this, [](netif* iface) -> err_t {
@@ -269,7 +269,7 @@ void Bridge::Impl::TcpFlow::error(void* arg, err_t error) {
 err_t Bridge::Impl::accept(void* arg, tcp_pcb* pcb, err_t error) {
     auto& owner = *static_cast<Impl*>(arg);
     if (!pcb) return ERR_MEM;
-    if (error != ERR_OK) { tcp_abort(pcb); return ERR_ABRT; }
+    if (error != ERR_OK || !owner.network_available) { tcp_abort(pcb); return ERR_ABRT; }
     try {
         // Grow storage before installing callbacks; allocation failure must not
         // destroy a flow that already owns the PCB and then abort it a second time.
@@ -405,6 +405,11 @@ void Bridge::Impl::queue_udp(Endpoint source, Endpoint target, std::span<const u
     const auto checksum = read_be16(bytes.data() + 6);
     if (!source.port || !target.port || (source.ipv6 && !checksum) ||
         (checksum && transport_checksum(source, target, 17, bytes))) { ++stats.dropped; return; }
+    if (!network_available) {
+        ++stats.dropped;
+        send_udp_error(udp_port_unreachable(ip_header, bytes));
+        return;
+    }
     const UdpKey key{source, target};
     auto it = udp.find(key);
     if (it != udp.end() && (*it)->dead) { udp.erase(it); it = udp.end(); }
@@ -583,9 +588,26 @@ void Bridge::Impl::step() {
     work_remaining = work_remaining || stats.packets_in != received_before || stats.packets_out != sent_before;
     if (!fatal.empty()) throw std::runtime_error(fatal);
 }
-Bridge::Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop)
-    : impl_(std::make_unique<Impl>(adapter, proxy, outbound, stop)) {}
+Bridge::Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network)
+    : impl_(std::make_unique<Impl>(adapter, proxy, outbound, stop, network)) {}
 Bridge::~Bridge() = default;
+bool Bridge::take_network_change() { return impl_->notifications.take_network_change(); }
+bool Bridge::set_outbound(const std::optional<Outbound>& outbound) {
+    auto& state = *impl_;
+    if (outbound && state.network_available && same_outbound_path(state.outbound, *outbound)) {
+        state.outbound = *outbound;
+        return false; // unrelated/self-generated notifications must not reset flows
+    }
+    if (!outbound && !state.network_available) return false;
+    state.network_available = false;
+    state.tcp.clear(); // lwIP aborts old PCBs; registrations retire via IOCP REMOVE
+    for (auto& flow : state.udp) {
+        try { state.fail_udp(*flow, "outbound network changed"); } catch (...) {}
+    }
+    state.udp.clear(); // never replay queued datagrams on another association
+    if (outbound) { state.outbound = *outbound; state.network_available = true; }
+    return true;
+}
 void Bridge::wait(DWORD milliseconds) { impl_->notifications.wait(milliseconds); }
 DWORD Bridge::wait_timeout() const {
     if (impl_->work_remaining || impl_->notifications.has_ready()) return 0;

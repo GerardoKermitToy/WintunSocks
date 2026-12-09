@@ -13,11 +13,15 @@ class Bridge {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
-    Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop);
+    Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network = nullptr);
     ~Bridge();
     Bridge(const Bridge&) = delete;
     Bridge& operator=(const Bridge&) = delete;
     void step();
+    bool take_network_change();
+    // Close old flows only when the usable path changes; nullopt suspends new
+    // SOCKS connections until an external notification supplies a valid path.
+    bool set_outbound(const std::optional<Outbound>& outbound);
     void wait(DWORD milliseconds);
     DWORD wait_timeout() const;
     const Metrics& metrics() const;

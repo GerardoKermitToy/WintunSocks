@@ -13,17 +13,20 @@ struct Port {
     ~Port() { if (value) CloseHandle(value); }
     void reset() { if (value) CloseHandle(std::exchange(value, nullptr)); }
 };
+constexpr ULONG_PTR network_completion_key = 1;
 // Context and port outlive every callback, including cancellation at teardown.
 struct EventWait {
     HANDLE port, event;
+    ULONG_PTR key;
     PTP_WAIT wait = nullptr;
     std::atomic<bool> armed = false;
     std::atomic<DWORD>& error;
-    EventWait(HANDLE port, HANDLE event, std::atomic<DWORD>& error) : port(port), event(event), error(error) {
+    EventWait(HANDLE port, HANDLE event, std::atomic<DWORD>& error, ULONG_PTR key = 0)
+        : port(port), event(event), key(key), error(error) {
         wait = CreateThreadpoolWait([](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
             auto& self = *static_cast<EventWait*>(context);
             self.armed.store(false);
-            if (!PostQueuedCompletionStatus(self.port, 0, 0, nullptr)) self.error.store(GetLastError());
+            if (!PostQueuedCompletionStatus(self.port, 0, self.key, nullptr)) self.error.store(GetLastError());
         }, this, nullptr);
         if (!wait) fail("CreateThreadpoolWait");
     }
@@ -62,6 +65,8 @@ struct SocketNotifications::Impl {
     Port port;
     std::atomic<DWORD> callback_error = ERROR_SUCCESS;
     EventWait input, stop;
+    std::unique_ptr<EventWait> network;
+    bool network_changed = false;
     std::list<Node> sockets; // stable completion keys until REMOVE, not until flow destruction
     std::vector<SOCK_NOTIFY_REGISTRATION> changes;
     std::vector<Node*> updates, ready, processing;
@@ -82,19 +87,24 @@ struct SocketNotifications::Impl {
         if (node.dirty) updates[node.dirty_index] = nullptr;
         node.dirty = false;
     }
-    Impl(HANDLE input, HANDLE stop, ResolverApi resolver_api)
+    Impl(HANDLE input, HANDLE stop, ResolverApi resolver_api, HANDLE network)
         : resolver(resolver_api), input(port.value, input, callback_error), stop(port.value, stop, callback_error) {
         this->stop.arm();
+        if (network) {
+            this->network = std::make_unique<EventWait>(port.value, network, callback_error, network_completion_key);
+            this->network->arm();
+        }
     }
     ~Impl() {
         input.cancel(); stop.cancel();
+        if (network) network->cancel();
         // No more callbacks or dequeues can use keys. Closing the port first
         // discards pending removal records before retiring socket handles/keys.
         port.reset(); sockets.clear();
     }
 };
-SocketNotifications::SocketNotifications(HANDLE input, HANDLE stop, ResolverApi resolver_api)
-    : impl_(std::make_unique<Impl>(input, stop, resolver_api)) {}
+SocketNotifications::SocketNotifications(HANDLE input, HANDLE stop, ResolverApi resolver_api, HANDLE network)
+    : impl_(std::make_unique<Impl>(input, stop, resolver_api, network)) {}
 SocketNotifications::~SocketNotifications() = default;
 Resolver& SocketNotifications::resolver() { return impl_->resolver; }
 SocketNotifications::Registration::Registration(SocketNotifications& owner, Socket socket, short edge_interests) : owner_(owner) {
@@ -152,6 +162,7 @@ void SocketNotifications::retire(Node* node) noexcept {
 void SocketNotifications::wait(DWORD milliseconds) {
     auto& state = *impl_;
     if (const auto error = state.callback_error.load()) fail("Socket notification completion", error);
+    if (state.network) state.network->arm();
     // Avoid a thread-pool hop when Wintun input became ready after step()'s
     // drain. The wait is still armed if the ring is empty, closing the race.
     if (milliseconds) {
@@ -209,6 +220,7 @@ void SocketNotifications::wait(DWORD milliseconds) {
     for (UINT32 i = 0; i < received; ++i) {
         const auto& completion = completions[i];
         if (!completion.lpCompletionKey) continue; // Wintun/stop thread-pool notification
+        if (completion.lpCompletionKey == network_completion_key) { state.network_changed = true; continue; }
         auto* node = reinterpret_cast<Node*>(completion.lpCompletionKey);
         const auto events = SocketNotificationRetrieveEvents(&completions[i]);
         if (events & SOCK_NOTIFY_EVENT_REMOVE) {
@@ -237,6 +249,7 @@ void SocketNotifications::maintenance() noexcept {
     compact_vector(state.ready, live); compact_vector(state.processing, live);
 }
 bool SocketNotifications::has_ready() const { return !impl_->ready.empty(); }
+bool SocketNotifications::take_network_change() { return std::exchange(impl_->network_changed, false); }
 void SocketNotifications::dispatch() {
     auto& state = *impl_;
     state.processing.swap(state.ready);
