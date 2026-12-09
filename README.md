@@ -47,6 +47,58 @@ win. This is not a kill switch or a guarantee against DNS or IPv6 leaks.
 Press **Ctrl+C** to stop the console version gracefully and remove its temporary
 adapter and routes.
 
+## Configuration files and profiles
+
+Keep reusable settings in a UTF-8 INI file; see the ready-to-copy
+[example](examples/profiles.ini) and [configuration reference](docs/CONFIGURATION.md).
+For example:
+
+```ini
+[defaults]
+proxy = 127.0.0.1:1080
+
+[work]
+default-route = true
+ipv6 = true
+
+[selected]
+skip-as-source = false
+route = 203.0.113.10/32
+```
+
+Select a profile explicitly:
+
+```powershell
+.\wintun-socks.exe --config .\profiles.ini --profile work
+```
+
+Check settings and the selected password environment variable **without creating
+an adapter, changing routes or contacting the proxy**:
+
+```powershell
+.\wintun-socks.exe --config .\profiles.ini --profile work --check-config
+```
+
+List the available profile names:
+
+```powershell
+.\wintun-socks.exe --config .\profiles.ini --list-profiles
+```
+
+Priority is **built-in defaults → `[defaults]` → selected profile → CLI**.
+Without `--profile`, only common settings are used. CLI options override the
+file; `--no-ipv6`, `--no-default-route` and `--no-self-test` disable inherited
+options. The first CLI `--route` or `--bypass-addresses` replaces that inherited
+list; `--clear-routes` / `--clear-bypass-addresses` empty it. Use `run-seconds = 0`
+or `--run-seconds 0` for no time limit.
+
+Values are unquoted, booleans are `true`/`false`, and `#`/`;` comments occupy a
+whole line. Store a `username` and `password-env` reference, **never a literal
+password**. The file is read only with `--config`, once at startup; editing it
+requires a restart. Profile names do not change adapter/control-event identity.
+The background EXE stays silent, including check/list output and errors. UAC and
+`wintun.dll` requirements apply to both EXEs, including check/list commands.
+
 ## Choosing a routing mode
 
 | Mode | When to use it |
@@ -139,6 +191,10 @@ IPv4 address.
 
 | Option | Purpose |
 | --- | --- |
+| `--config FILE` | Read an explicit UTF-8 INI configuration file. |
+| `--profile NAME` | Select a named section on top of common settings; requires `--config`. |
+| `--check-config` | Validate effective settings/credentials and exit without network changes. |
+| `--list-profiles` | List named sections and exit; requires `--config`. |
 | `--proxy HOST:PORT` | Specify the proxy instead of using a positional argument. |
 | `--username USER` | SOCKS5 username; use together with `--password-env`. |
 | `--password-env NAME` | Read the password from the named environment variable. |
@@ -147,7 +203,10 @@ IPv4 address.
 | `--no-skip-as-source` | Allow automatic selection of the Wintun source IP. |
 | `--route IPv4[/prefix]` | Add a temporary IPv4 destination route; repeatable. |
 | `--bypass-addresses IP,...` | Keep listed hosts outside the tunnel; requires `--default-route`. |
-| `--run-seconds N` | Stop gracefully after 1–86400 seconds. |
+| `--run-seconds N` | Stop gracefully after 1–86400 seconds; `0` removes the time limit. |
+| `--no-ipv6`, `--no-default-route`, `--no-self-test` | Disable the corresponding inherited option. |
+| `--skip-as-source` | Require a Wintun source-IP bind, unless preferred-default mode is enabled. |
+| `--clear-routes`, `--clear-bypass-addresses` | Empty the corresponding inherited list. |
 | `--self-test` | Check TCP and UDP through the proxy, then exit. |
 | `--test-ip IPv4` | Change the IPv4 self-test server. |
 | `--test-ipv6 IPv6` | Change the IPv6 self-test server; requires `--ipv6`. |
@@ -203,7 +262,7 @@ version's error message.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Normal or graceful completion, successful self-test, help or version request. |
+| `0` | Normal/graceful completion, successful self-test, configuration check/list, help or version request. |
 | `1` | Invalid arguments or an application/setup error. |
 | `2` | The network self-test ran but failed. |
 
@@ -229,6 +288,7 @@ same arguments to diagnose a problem.
 
 ## Further documentation
 
+- [Configuration files and named profiles](docs/CONFIGURATION.md)
 - [Building from source and running tests](docs/BUILDING.md)
 - [Application integration: adapter names, socket binding and control events](docs/INTEGRATION.md)
 - [Performance and local regression testing](docs/PERFORMANCE.md)

@@ -109,6 +109,21 @@ import tables, and `app-version` uses Windows PowerShell to inspect their versio
 resources without starting either application. `app-build-metadata` verifies
 application PDBs, filename-only CodeView references and DLL runtime imports.
 The resolver tests inject native calls rather than performing real DNS queries.
+The options tests inject INI contents and verify merging, profiles, credentials,
+validation and legacy CLI behavior without file discovery or network traffic.
+
+For process-level configuration tests of both EXEs in Release/Debug:
+
+```powershell
+python -I -W error::SyntaxWarning .\tests\configuration.py
+```
+
+These checks are separate from CTest: application manifests still require
+**Administrator**, and each EXE needs its adjacent `wintun.dll`. The test uses
+only `--check-config`, `--list-profiles`, help/version and rejected options. It
+creates no adapters/routes and makes no DNS/proxy requests. UTF-8/Unicode paths,
+credential references, console/silent output and failures are checked; artifacts
+stay under `build/configuration-*`.
 
 There is no separate formatter/linter target. C++ targets compile with
 `/W4 /permissive- /utf-8`. Check patch whitespace with:
@@ -131,7 +146,11 @@ python -I -W error::SyntaxWarning .\tests\local_proxy.py --config Release
 ```
 
 It reflects documentation-address traffic locally and never contacts remote
-targets. See [PERFORMANCE.md](PERFORMANCE.md) for its options and profiling
+targets. Add `--via-profile` to exercise a generated INI file and named profile
+with the same data-plane/cleanup checks instead of CLI-only settings. The
+`--config Release|Debug` option belongs to the Python fixture and selects the
+build; it is not the application's `--config FILE` option. See
+[PERFORMANCE.md](PERFORMANCE.md) for its options and profiling
 methodology, and [UDP_DIAGNOSIS.md](UDP_DIAGNOSIS.md) for the known upstream
 Wintun UDP issue. To check fixture helpers without adapters or network traffic:
 

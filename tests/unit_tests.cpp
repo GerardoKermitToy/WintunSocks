@@ -4,6 +4,7 @@
 #include <functional>
 #include <iostream>
 
+void test_options(const std::function<void(bool, const char*)>& check);
 void test_packet_filter(const std::function<void(bool, const char*)>& check);
 void test_pbuf_queue(const std::function<void(bool, const char*)>& check);
 void test_socket_notifications(const std::function<void(bool, const char*)>& check);
@@ -191,6 +192,7 @@ void test_source_binding(bool ipv6) {
 int main() {
     try {
         ws::Winsock winsock;
+        test_options(check);
         test_adapter_names();
         test_route_policy();
         test_routes(check);

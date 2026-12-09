@@ -16,6 +16,26 @@ spec.loader.exec_module(proxy)
 
 
 class FixtureTests(unittest.TestCase):
+    def test_application_cli_arguments(self):
+        self.assertEqual(proxy.application_arguments("localhost:1080", False, 300),
+                         ["localhost:1080", "--ipv6", "--run-seconds", "300"])
+        self.assertEqual(proxy.application_arguments("[::1]:1080", True, 600),
+                         ["[::1]:1080", "--ipv6", "--run-seconds", "600", "--username", "local-test",
+                          "--password-env", "WINTUN_LOCAL_TEST_PASSWORD"])
+
+    def test_application_profile_arguments(self):
+        for auth in (False, True):
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "profile with spaces.ini"
+                self.assertEqual(proxy.application_arguments("[::1]:1080", auth, 300, path),
+                                 ["--config", str(path), "--profile", "local-test"])
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("[defaults]\nproxy = 127.0.0.1:1\nipv6 = false\nrun-seconds = 1\n", text)
+                self.assertIn("[local-test]\nproxy = [::1]:1080\nipv6 = true\nrun-seconds = 300\n", text)
+                self.assertEqual("username = local-test" in text, auth)
+                self.assertEqual("password-env = WINTUN_LOCAL_TEST_PASSWORD" in text, auth)
+                self.assertNotIn("local-password", text)
+
     def test_credential_aliases(self):
         self.assertEqual(proxy.life.alias_for("127.0.0.1:1234"), "127_0_0_1_1234")
         for username, password, checksum4, checksum6 in (

@@ -1,4 +1,5 @@
 #include "network_changes.hpp"
+#include "options.hpp"
 #include "bridge.hpp"
 #include "selftest.hpp"
 #include "shutdown.hpp"
@@ -8,7 +9,6 @@
 #include <cstdlib>
 #include <atomic>
 #include <algorithm>
-#include <charconv>
 #include <iostream>
 #include <thread>
 
@@ -19,15 +19,6 @@ constexpr bool silent = true;
 constexpr bool silent = false;
 #endif
 
-struct Options {
-    ws::ProxyConfig proxy;
-    std::vector<ws::Cidr> routes;
-    bool self_test = false;
-    ws::AdapterOptions adapter;
-    uint32_t test_address = 0;
-    ws::Ipv6Address test_address6{};
-    unsigned seconds = 0;
-};
 void version() {
     std::cout << "wintun-socks " << WINTUN_SOCKS_VERSION << '\n';
 }
@@ -35,6 +26,11 @@ void help() {
     version();
     std::cout << R"(
 wintun-socks [socks5://]HOST:PORT [options]
+wintun-socks --config FILE [--profile NAME] [options]
+  --config FILE             Read a UTF-8 INI file (only when explicitly requested)
+  --profile NAME            Select a named section on top of [defaults]
+  --check-config            Validate effective options/environment, then exit without network changes
+  --list-profiles           List named sections, then exit; requires --config
   --proxy HOST:PORT          Alternative to the positional proxy; IPv6: [ADDRESS]:PORT
   --username USER           SOCKS5 username/password authentication
   --password-env NAME       Read SOCKS5 password from an environment variable
@@ -48,9 +44,19 @@ wintun-socks [socks5://]HOST:PORT [options]
   --self-test               Source-bound HTTP, TCP DNS, 5 UDP DNS; both families with --ipv6
   --test-ip IPv4            IPv4 self-test target (default 1.1.1.1; ports 80/53)
   --test-ipv6 IPv6           IPv6 target (default 2606:4700:4700::1111; needs --ipv6)
-  --run-seconds N           Stop after N seconds (otherwise Ctrl+C / Windows shutdown)
+  --run-seconds N           Stop after 1..86400 seconds; 0 removes the time limit
+  --no-ipv6 / --no-default-route / --no-self-test
+                            Disable the corresponding configured option
+  --skip-as-source         Restore source-bound mode (unless --default-route)
+  --clear-routes / --clear-bypass-addresses
+                            Clear the corresponding inherited list
   --version                 Show the application version
   --help                    Show this help
+
+INI precedence: built-in defaults < [defaults] < selected profile < command line.
+Keys use option names without --; booleans are true/false; passwords use password-env.
+The first route/bypass setting in a higher layer replaces the inherited list.
+No automatic file discovery or reload. --check-config does not test proxy connectivity.
 
 Requires Administrator, SOCKS5 over IPv4/IPv6, matching wintun.dll beside the executable.
 Proxy accepts DNS names, IPv4:PORT and [IPv6]:PORT (optional numeric %scope).
@@ -81,66 +87,6 @@ ICMP forwarding and SOCKS UDP fragments unsupported.
 IPv6 destinations use ATYP=4; proxy/UDP relay transport independently uses IPv4 or IPv6.
 )";
 }
-Options parse_options(int argc, char** argv) {
-    Options options; options.test_address = ws::parse_ipv4("1.1.1.1");
-    options.test_address6 = ws::parse_ipv6("2606:4700:4700::1111");
-    bool test_ipv6_set = false;
-    std::string proxy, username, password_variable;
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg = argv[i];
-        auto value = [&]() -> std::string_view { if (++i >= argc) throw std::runtime_error("Missing value for " + std::string(arg)); return argv[i]; };
-        if (arg == "--proxy") { if (!proxy.empty()) throw std::runtime_error("Specify proxy once"); proxy = value(); }
-        else if (arg == "--username") username = value();
-        else if (arg == "--password-env") password_variable = value();
-        else if (arg == "--route") { auto route = ws::parse_cidr(value()); if (!route.prefix) throw std::runtime_error("Default routes are forbidden"); options.routes.push_back(route); }
-        else if (arg == "--self-test") options.self_test = true;
-        else if (arg == "--ipv6") options.adapter.ipv6 = true;
-        else if (arg == "--no-skip-as-source") options.adapter.skip_as_source = false;
-        else if (arg == "--default-route") options.adapter.default_route = true;
-        else if (arg == "--bypass-addresses") {
-            for (const auto& address : ws::parse_bypass_addresses(value())) {
-                auto& addresses = options.adapter.bypass_addresses;
-                if (std::find(addresses.begin(), addresses.end(), address) == addresses.end()) addresses.push_back(address);
-            }
-        }
-        else if (arg == "--test-ipv6") { options.test_address6 = ws::parse_ipv6(value()); test_ipv6_set = true; }
-        else if (arg == "--test-ip") options.test_address = ws::parse_ipv4(value());
-        else if (arg == "--run-seconds") {
-            const auto text = value();
-            auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), options.seconds);
-            if (error != std::errc{} || end != text.data() + text.size() || !options.seconds || options.seconds > 86400) throw std::runtime_error("run-seconds must be 1..86400");
-        }
-        else if (!arg.starts_with('-') && proxy.empty()) proxy = arg;
-        else throw std::runtime_error("Unknown/duplicate option: " + std::string(arg));
-    }
-    if (proxy.empty()) throw std::runtime_error("Specify a SOCKS5 proxy; use --help");
-    if (options.adapter.default_route) options.adapter.skip_as_source = false;
-    if (!options.adapter.bypass_addresses.empty() && !options.adapter.default_route)
-        throw std::runtime_error("--bypass-addresses requires --default-route");
-    for (const auto& address : options.adapter.bypass_addresses)
-        if (!address.ipv6 && std::any_of(options.routes.begin(), options.routes.end(), [&](ws::Cidr route) {
-                return route.prefix == 32 && route.network == ntohl(address.address);
-            })) throw std::runtime_error("An explicit --route /32 conflicts with --bypass-addresses");
-    if (test_ipv6_set && !options.adapter.ipv6) throw std::runtime_error("--test-ipv6 requires --ipv6");
-    if (options.adapter.ipv6 && !ws::proxyable_ipv6(options.test_address6)) throw std::runtime_error("IPv6 test target must be global or unique-local unicast");
-    options.proxy = ws::parse_proxy(proxy); options.proxy.username = username;
-    options.proxy.resolve_each_connection = !options.adapter.default_route;
-    if (username.empty() != password_variable.empty()) throw std::runtime_error("Use --username and --password-env together");
-    if (!password_variable.empty()) {
-        const auto key = ws::widen(password_variable);
-        const DWORD length = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
-        if (!length) throw std::runtime_error("Password environment variable is empty or absent");
-        std::wstring password(length, L'\0');
-        const DWORD used = GetEnvironmentVariableW(key.c_str(), password.data(), length);
-        if (!used || used >= length) throw std::runtime_error("Password environment variable changed");
-        const int bytes = WideCharToMultiByte(CP_UTF8, 0, password.data(), static_cast<int>(used), nullptr, 0, nullptr, nullptr);
-        options.proxy.password.resize(bytes);
-        WideCharToMultiByte(CP_UTF8, 0, password.data(), static_cast<int>(used), options.proxy.password.data(), bytes, nullptr, nullptr);
-        SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
-        (void)ws::socks_auth(options.proxy);
-    }
-    return options;
-}
 void print_metrics(const ws::Metrics& stats) {
     ws::log("Packets: Wintun->stack=" + std::to_string(stats.packets_in) + " stack->Wintun=" + std::to_string(stats.packets_out) + " dropped=" + std::to_string(stats.dropped));
     ws::log("TCP: accepted=" + std::to_string(stats.tcp_accepted) + " SOCKS_CONNECTED=" + std::to_string(stats.tcp_connected) + " bytes_up=" + std::to_string(stats.tcp_up) + " bytes_down=" + std::to_string(stats.tcp_down));
@@ -150,15 +96,23 @@ void print_metrics(const ws::Metrics& stats) {
 }
 }
 int run_application(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg = argv[i];
-        if (arg == "--help") { if (!silent) help(); return 0; }
-        if (arg == "--version") { if (!silent) version(); return 0; }
+    std::vector<std::string_view> arguments;
+    for (int i = 1; i < argc; ++i) arguments.emplace_back(argv[i]);
+    const auto options = ws::parse_options(arguments);
+    switch (options.action) {
+    case ws::OptionAction::help: if (!silent) help(); return 0;
+    case ws::OptionAction::version: if (!silent) version(); return 0;
+    case ws::OptionAction::check_config:
+        if (!silent) std::cout << "Configuration is valid (no network changes made).\n";
+        return 0;
+    case ws::OptionAction::list_profiles:
+        if (!silent) for (const auto& profile : options.profiles) std::cout << profile << '\n';
+        return 0;
+    case ws::OptionAction::run: break;
     }
     ws::Shutdown stop(!silent);
     const auto stop_event = stop.event();
     ws::Winsock winsock;
-    const auto options = parse_options(argc, argv);
     // Serialize the entire lifecycle, including DNS, stale-profile cleanup and
     // adapter teardown. Notification handles do not identify a running instance.
     stop.claim_adapter(ws::adapter_name(options.proxy, options.adapter.ipv6));

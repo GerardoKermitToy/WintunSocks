@@ -12,6 +12,63 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
+## Configuration files and named profiles (2026-12-09)
+
+Both applications and all test targets built in Release/Debug with `/W4
+/permissive-` and no compiler warnings. All seven CTest suites passed in each
+configuration (final runs: Release 4.45 s, Debug 5.30 s). The eleven offline
+`tests/local_proxy_tests.py` helper tests passed. `git diff --check` was clean.
+
+New injected options tests cover legacy CLI defaults, explicit UTF-8 INI loading,
+BOM/CRLF/Unicode names, optional global/default sections, case-sensitive profile
+selection, default/profile/CLI precedence independent of argument order, false
+and zero overrides, source-policy implications, list replacement/clearing/order,
+deduplication, partial profiles and final cross-field dependencies. They also
+cover credential inheritance/clearing, selected environment lookup, unknown and
+malformed keys in unused sections, duplicate settings/sections, malformed UTF-8,
+UTF-16/NUL/control rejection, file/line/key diagnostics without literal-password
+output, and action-like option values that must not bypass checking.
+
+The elevated **offline** `tests/configuration.py` suite passed for both EXEs in
+Release and Debug. It checked actual file I/O through Unicode/spaced paths,
+UTF-8 BOM/CRLF, effective-option checking, profile listing, credential environment
+references, CLI overrides, missing files/profiles/passwords, merged conflicts,
+malformed/UTF-16/NUL files and directory inputs. It verified no implicit file
+discovery, help/version without file loading, preserved signal state of
+pre-created Stop/Completed events, unchanged NetworkList keys/values and empty
+stdout/stderr for every silent-build action/error. These actions return before
+DNS, instance claim, lifecycle initialization or adapter/route changes. Artifacts:
+`build/configuration-20261209-200743-4725d964/`.
+
+Three elevated loopback-only regressions ran **serially**:
+
+- Release `wintun-socksw`, numeric IPv4 proxy, no authentication, launched with a
+  generated INI file and named profile: eight flows per protocol, 1 MiB TCP per
+  destination family, four UDP rounds, 0.25-second idle phases.
+- Debug `wintun-socks`, `localhost` proxy and SOCKS authentication, same named
+  profile launch and workload.
+- Release `wintun-socks`, numeric IPv6 proxy and SOCKS authentication, legacy
+  CLI-only launch: eight flows per protocol, 256 KiB TCP per family, four UDP
+  rounds and 0.25-second idle phases.
+
+All passed IPv4/IPv6 TCP bulk/half-close, UDP payload/order/queued bursts, ICMP
+control-failure delivery, graceful exit `0`, temporary adapter/event removal and
+exact NetworkList cleanup. The silent run emitted no stdout/stderr; no test
+application process remained. The profile fixture intentionally overrides an
+unusable common proxy and short timeout, exercising actual selected settings
+rather than merely passing unused `--config` arguments. Artifacts:
+
+- `build/local-proxy-20261209-200747-profiles-release/`
+- `build/local-proxy-20261209-200753-profiles-debug/`
+- `build/local-proxy-20261209-200811-profiles-legacy-cli/`
+
+No remote proxy/destination, physical network switch or system-wide preferred
+routing fixture was used for this update. These compact live checks establish
+configuration/data-plane/cleanup regression safety, not performance results or
+resolution of the upstream Wintun receive-ring issue. Configuration is read only
+at explicit startup: no automatic discovery, reload or polling timer was added.
+Profile names do not change the existing adapter/control-object identity scheme.
+
 ## Event-driven network recovery (2026-12-09)
 
 Release and Debug builds completed with `/W4 /permissive-`; all seven CTest

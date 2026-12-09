@@ -412,6 +412,21 @@ def udp_failure(addresses):
                 raise RuntimeError("UDP control closure did not reach the local client as ICMP")
 
 
+def application_arguments(authority, auth, run_seconds, profile_file=None):
+    """Build equivalent CLI-only or explicit INI/profile application launches."""
+    if profile_file is not None:
+        text = ("[defaults]\nproxy = 127.0.0.1:1\nipv6 = false\nrun-seconds = 1\n"
+                "[local-test]\nproxy = " + authority + "\nipv6 = true\nrun-seconds = " + str(run_seconds) + "\n")
+        if auth:
+            text += "username = local-test\npassword-env = WINTUN_LOCAL_TEST_PASSWORD\n"
+        profile_file.write_text(text, encoding="utf-8")
+        return ["--config", str(profile_file), "--profile", "local-test"]
+    flags = [authority, "--ipv6", "--run-seconds", str(run_seconds)]
+    if auth:
+        flags += ["--username", "local-test", "--password-env", "WINTUN_LOCAL_TEST_PASSWORD"]
+    return flags
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", choices=["Release", "Debug"], default="Release")
@@ -427,6 +442,7 @@ def main():
     parser.add_argument("--bytes", type=int, default=8 * 1024 * 1024, help="TCP bytes per family")
     parser.add_argument("--label", default="local")
     parser.add_argument("--auth", action="store_true")
+    parser.add_argument("--via-profile", action="store_true", help="Launch through a generated UTF-8 INI file and named profile instead of CLI-only settings")
     parser.add_argument("--proxy-transport", choices=["ipv4", "ipv6", "hostname"], default="ipv4",
                         help="Loopback SOCKS transport: numeric IPv4, numeric IPv6, or localhost (system resolution)")
     parser.add_argument("--cpu-profile", action="store_true", help="Record the UDP phase locally with WPR CPU; never stop a pre-existing recording")
@@ -450,7 +466,7 @@ def main():
                "windows_build": sys.getwindowsversion().build, "python_version": sys.version,
                "flows_per_protocol": args.flows, "tcp_bytes_per_family": args.bytes, "udp_rounds": args.udp_rounds,
                "udp_matrix_enabled": args.udp_matrix, "udp_payload_sizes": args.udp_payload_sizes,
-               "auth": args.auth, "proxy_transport": args.proxy_transport,
+               "auth": args.auth, "proxy_transport": args.proxy_transport, "via_profile": args.via_profile,
                "read_delay_seconds": args.read_delay, "idle_seconds": args.seconds}
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
         results["processor"] = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
@@ -466,10 +482,10 @@ def main():
         life.check(life.no_adapter(alias) and life.named_event_absent("Stop", alias) and life.named_event_absent("Completed", alias),
                    "no pre-existing local test resources")
         before = life.snapshot()
-        flags = [authority, "--ipv6", "--run-seconds", "600" if args.udp_matrix else "300"]
         if args.auth:
             os.environ["WINTUN_LOCAL_TEST_PASSWORD"] = "local-password"
-            flags += ["--username", "local-test", "--password-env", "WINTUN_LOCAL_TEST_PASSWORD"]
+        flags = application_arguments(authority, args.auth, 600 if args.udp_matrix else 300,
+                                      life.ARTIFACTS / "launch.ini" if args.via_profile else None)
         with life.running(executable, flags) as process:
             results["pid"] = process.pid
             output = {"out": [], "err": []}

@@ -4,6 +4,31 @@ This reference is for applications and controllers integrating with wintun-socks
 For ordinary command-line use, see [README.md](../README.md); for builds and tests,
 see [BUILDING.md](BUILDING.md).
 
+## Configuration and named profiles
+
+Controllers may launch either EXE with `--config FILE --profile NAME` instead of
+constructing all options on the command line. See [CONFIGURATION.md](CONFIGURATION.md)
+for the UTF-8 INI syntax, precedence and list replacement rules. Always supply an
+explicit trusted path and protect the file from untrusted writes. The application
+never discovers a file implicitly or reloads one while running.
+
+Profile names select settings only: they do not become interface aliases,
+mutex names or event names. Derive identity from the **effective merged** proxy,
+credentials and IPv6 flag using the rules below. Two profiles can resolve to the
+same identity and are then mutually exclusive, just like CLI-only launches.
+No instance-alias override or IPC protocol was added.
+
+`--check-config` returns before constructing `Shutdown` or initializing Winsock,
+performing DNS, claiming the instance mutex, resetting notification events or
+creating an adapter. Success means that effective options and the selected
+password environment are valid, not that a proxy or route is reachable.
+`--list-profiles` additionally needs no effective proxy/password; it checks file
+syntax/individual values and lists section names. Neither action publishes
+`Completed` or modifies an already running instance. Both retain direct DLL
+imports and administrator manifests. Silent builds never output text, including
+for these actions, so controllers must wait for the process and inspect its exit
+code (`0`/`1`); use the console EXE when profile names/errors are needed.
+
 ## Adapter identity
 
 For a proxy without authentication or `--ipv6`, the interface alias is derived

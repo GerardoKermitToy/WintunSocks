@@ -30,7 +30,7 @@ add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE
 include(cmake/lwip.cmake)
 include(cmake/wintun.cmake)
 add_library(proxy_support STATIC
-  src/common.cpp src/protocol.cpp src/socks.cpp src/network.cpp src/routes.cpp
+  src/common.cpp src/options.cpp src/protocol.cpp src/socks.cpp src/network.cpp src/routes.cpp
   src/netbios.cpp src/bindings.cpp src/network_profiles.cpp src/network_changes.cpp src/shutdown.cpp src/socket_notifications.cpp src/resolver.cpp)
 target_include_directories(proxy_support PUBLIC include api)
 # Socket-state IOCP notifications are used on the Windows 11 runtime target.
@@ -83,7 +83,7 @@ if(BUILD_TESTING)
     "-DEXPORTS=${CMAKE_SOURCE_DIR}/api/wintun.def"
     "-DCONSOLE=$<TARGET_FILE:wintun-socks>" "-DSILENT=$<TARGET_FILE:wintun-socksw>"
     -P "${CMAKE_SOURCE_DIR}/tests/wintun_imports.cmake")
-  add_executable(unit-tests tests/unit_tests.cpp tests/packet_tests.cpp tests/pbuf_queue_tests.cpp
+  add_executable(unit-tests tests/unit_tests.cpp tests/options_tests.cpp tests/packet_tests.cpp tests/pbuf_queue_tests.cpp
     tests/socket_notification_tests.cpp tests/network_change_tests.cpp tests/resolver_tests.cpp tests/route_tests.cpp src/pbuf_queue.cpp)
   target_link_libraries(unit-tests PRIVATE proxy_support lwip)
   target_compile_options(unit-tests PRIVATE /W4 /permissive- /utf-8)
