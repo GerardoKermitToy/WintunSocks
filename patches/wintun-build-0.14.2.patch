@@ -1,0 +1,25 @@
+diff --git a/driver/driver.vcxproj b/driver/driver.vcxproj
+index 63795e5..a20186f 100644
+--- a/driver/driver.vcxproj
++++ b/driver/driver.vcxproj
+@@ -21,6 +21,7 @@
+     </ClCompile>
+     <Link>
+       <AdditionalDependencies>ndis.lib;wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies>
++      <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
+     </Link>
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+diff --git a/wintun.props b/wintun.props
+index 4b43ab9..8f5570f 100644
+--- a/wintun.props
++++ b/wintun.props
+@@ -79,7 +79,7 @@
+   <PropertyGroup>
+     <WintunVersionMaj>0</WintunVersionMaj>
+     <WintunVersionMin>14</WintunVersionMin>
+-    <WintunVersionRel>1</WintunVersionRel>
++    <WintunVersionRel>2</WintunVersionRel>
+ 
+     <!-- Used for versioning, must be n.n[.n[.n]]. -->
+     <WintunVersion>$(WintunVersionMaj).$(WintunVersionMin)</WintunVersion>

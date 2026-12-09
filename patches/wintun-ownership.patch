@@ -1,0 +1,555 @@
+diff --git a/api/adapter.c b/api/adapter.c
+index 0dd8c42..d496dd3 100644
+--- a/api/adapter.c
++++ b/api/adapter.c
+@@ -110,80 +110,6 @@ cleanupKey:
+     return RET_ERROR(TRUE, LastError);
+ }
+ 
+-static volatile LONG OrphanThreadIsWorking = FALSE;
+-
+-static DWORD
+-DoOrphanedDeviceCleanup(_In_opt_ LPVOID Ctx)
+-{
+-    AdapterCleanupOrphanedDevices();
+-    OrphanThreadIsWorking = FALSE;
+-    return 0;
+-}
+-
+-static VOID QueueUpOrphanedDeviceCleanupRoutine(VOID)
+-{
+-    if (InterlockedCompareExchange(&OrphanThreadIsWorking, TRUE, FALSE) == FALSE)
+-        QueueUserWorkItem(DoOrphanedDeviceCleanup, NULL, 0);
+-}
+-
+-VOID AdapterCleanupOrphanedDevices(VOID)
+-{
+-    HANDLE DeviceInstallationMutex = NamespaceTakeDeviceInstallationMutex();
+-    if (!DeviceInstallationMutex)
+-    {
+-        LOG_LAST_ERROR(L"Failed to take device installation mutex");
+-        return;
+-    }
+-
+-    if (IsWindows7)
+-    {
+-        AdapterCleanupOrphanedDevicesWin7();
+-        goto cleanupDeviceInstallationMutex;
+-    }
+-
+-    HDEVINFO DevInfo = SetupDiGetClassDevsExW(&GUID_DEVCLASS_NET, WINTUN_ENUMERATOR, NULL, 0, NULL, NULL, NULL);
+-    if (DevInfo == INVALID_HANDLE_VALUE)
+-    {
+-        LOG_LAST_ERROR(L"Failed to get adapters");
+-        goto cleanupDeviceInstallationMutex;
+-    }
+-
+-    SP_DEVINFO_DATA DevInfoData = { .cbSize = sizeof(DevInfoData) };
+-    for (DWORD EnumIndex = 0;; ++EnumIndex)
+-    {
+-        if (!SetupDiEnumDeviceInfo(DevInfo, EnumIndex, &DevInfoData))
+-        {
+-            if (GetLastError() == ERROR_NO_MORE_ITEMS)
+-                break;
+-            continue;
+-        }
+-        ULONG Status, Code;
+-        if (CM_Get_DevNode_Status(&Status, &Code, DevInfoData.DevInst, 0) == CR_SUCCESS && !(Status & DN_HAS_PROBLEM))
+-            continue;
+-
+-        DEVPROPTYPE PropType;
+-        WCHAR Name[MAX_ADAPTER_NAME] = L"<unknown>";
+-        SetupDiGetDevicePropertyW(
+-            DevInfo,
+-            &DevInfoData,
+-            &DEVPKEY_Wintun_Name,
+-            &PropType,
+-            (PBYTE)Name,
+-            MAX_ADAPTER_NAME * sizeof(Name[0]),
+-            NULL,
+-            0);
+-        if (!AdapterRemoveInstance(DevInfo, &DevInfoData))
+-        {
+-            LOG_LAST_ERROR(L"Failed to remove orphaned adapter \"%s\"", Name);
+-            continue;
+-        }
+-        LOG(WINTUN_LOG_INFO, L"Removed orphaned adapter \"%s\"", Name);
+-    }
+-    SetupDiDestroyDeviceInfoList(DevInfo);
+-cleanupDeviceInstallationMutex:
+-    NamespaceReleaseMutex(DeviceInstallationMutex);
+-}
+-
+ _Use_decl_annotations_
+ VOID WINAPI
+ WintunCloseAdapter(WINTUN_ADAPTER *Adapter)
+@@ -195,12 +121,11 @@ WintunCloseAdapter(WINTUN_ADAPTER *Adapter)
+         SwDeviceClose(Adapter->SwDevice);
+     if (Adapter->DevInfo)
+     {
+-        if (!AdapterRemoveInstance(Adapter->DevInfo, &Adapter->DevInfoData))
++        if (Adapter->OwnsDevice && !AdapterRemoveInstance(Adapter->DevInfo, &Adapter->DevInfoData))
+             LOG_LAST_ERROR(L"Failed to remove adapter when closing");
+         SetupDiDestroyDeviceInfoList(Adapter->DevInfo);
+     }
+     Free(Adapter);
+-    QueueUpOrphanedDeviceCleanupRoutine();
+ }
+ 
+ static _Return_type_success_(return != FALSE)
+@@ -541,9 +466,7 @@ WintunCreateAdapter(LPCWSTR Name, LPCWSTR TunnelType, const GUID *RequestedGUID)
+         goto cleanup;
+     }
+ 
+-    HDEVINFO DevInfoExistingAdapters;
+-    SP_DEVINFO_DATA_LIST *ExistingAdapters;
+-    if (!DriverInstall(&DevInfoExistingAdapters, &ExistingAdapters))
++    if (!DriverInstall())
+     {
+         LastError = GetLastError();
+         goto cleanupDeviceInstallationMutex;
+@@ -553,7 +476,11 @@ WintunCreateAdapter(LPCWSTR Name, LPCWSTR TunnelType, const GUID *RequestedGUID)
+ 
+     Adapter = Zalloc(sizeof(*Adapter));
+     if (!Adapter)
+-        goto cleanupDriverInstall;
++    {
++        LastError = GetLastError();
++        goto cleanupDeviceInstallationMutex;
++    }
++    Adapter->OwnsDevice = TRUE;
+ 
+     WCHAR TunnelTypeName[MAX_ADAPTER_NAME + 8];
+     if (_snwprintf_s(TunnelTypeName, _countof(TunnelTypeName), _TRUNCATE, L"%s Tunnel", TunnelType) == -1)
+@@ -804,12 +731,9 @@ cleanupAdapter:
+         WintunCloseAdapter(Adapter);
+         Adapter = NULL;
+     }
+-cleanupDriverInstall:
+-    DriverInstallDeferredCleanup(DevInfoExistingAdapters, ExistingAdapters);
+ cleanupDeviceInstallationMutex:
+     NamespaceReleaseMutex(DeviceInstallationMutex);
+ cleanup:
+-    QueueUpOrphanedDeviceCleanupRoutine();
+     return RET_ERROR(Adapter, LastError);
+ }
+ 
+@@ -895,7 +819,6 @@ cleanupAdapter:
+ cleanupDeviceInstallationMutex:
+     NamespaceReleaseMutex(DeviceInstallationMutex);
+ cleanup:
+-    QueueUpOrphanedDeviceCleanupRoutine();
+     return RET_ERROR(Adapter, LastError);
+ }
+ 
+diff --git a/api/adapter.h b/api/adapter.h
+index cfa22fd..1e69069 100644
+--- a/api/adapter.h
++++ b/api/adapter.h
+@@ -26,6 +26,7 @@ typedef struct _WINTUN_ADAPTER
+     HSWDEVICE SwDevice;
+     HDEVINFO DevInfo;
+     SP_DEVINFO_DATA DevInfoData;
++    BOOL OwnsDevice; /* Only WintunCreateAdapter may authorize device removal. */
+     WCHAR *InterfaceFilename;
+     GUID CfgInstanceID;
+     WCHAR DevInstanceID[MAX_DEVICE_ID_LEN];
+@@ -81,16 +82,6 @@ _Post_maybenull_
+ LPWSTR
+ AdapterGetDeviceObjectFileName(_In_z_ LPCWSTR InstanceId);
+ 
+-/**
+- * Cleans up adapters with no attached process.
+- */
+-VOID AdapterCleanupOrphanedDevices(VOID);
+-
+-/**
+- * Cleans up adapters that use the old enumerator.
+- */
+-VOID AdapterCleanupLegacyDevices(VOID);
+-
+ /**
+  * Removes the specified device instance.
+  *
+diff --git a/api/adapter_win7.h b/api/adapter_win7.h
+index affbd09..7f1b3ef 100644
+--- a/api/adapter_win7.h
++++ b/api/adapter_win7.h
+@@ -249,103 +249,3 @@ CreateAdapterPostWin7(_Inout_ WINTUN_ADAPTER *Adapter, _In_z_ LPCWSTR TunnelType
+         (DWORD)((wcslen(TunnelTypeName) + 1) * sizeof(TunnelTypeName[0])));
+ }
+ 
+-static BOOL
+-ProcessIsStale(_In_ OWNING_PROCESS *OwningProcess)
+-{
+-    HANDLE Process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, OwningProcess->ProcessId);
+-    if (!Process)
+-        return TRUE;
+-    FILETIME CreationTime, Unused;
+-    BOOL Ret = GetProcessTimes(Process, &CreationTime, &Unused, &Unused, &Unused);
+-    CloseHandle(Process);
+-    if (!Ret)
+-        return FALSE;
+-    return !!memcmp(&CreationTime, &OwningProcess->CreationTime, sizeof(CreationTime));
+-}
+-
+-VOID AdapterCleanupOrphanedDevicesWin7(VOID)
+-{
+-    HDEVINFO DevInfo = SetupDiGetClassDevsExW(&GUID_DEVCLASS_NET, WINTUN_ENUMERATOR, NULL, 0, NULL, NULL, NULL);
+-    if (DevInfo == INVALID_HANDLE_VALUE)
+-    {
+-        if (GetLastError() != ERROR_INVALID_DATA)
+-            LOG_LAST_ERROR(L"Failed to get adapters");
+-        return;
+-    }
+-
+-    SP_DEVINFO_DATA DevInfoData = { .cbSize = sizeof(DevInfoData) };
+-    for (DWORD EnumIndex = 0;; ++EnumIndex)
+-    {
+-        if (!SetupDiEnumDeviceInfo(DevInfo, EnumIndex, &DevInfoData))
+-        {
+-            if (GetLastError() == ERROR_NO_MORE_ITEMS)
+-                break;
+-            continue;
+-        }
+-
+-        OWNING_PROCESS OwningProcess;
+-        DEVPROPTYPE PropType;
+-        if (SetupDiGetDevicePropertyW(
+-                DevInfo,
+-                &DevInfoData,
+-                &DEVPKEY_Wintun_OwningProcess,
+-                &PropType,
+-                (PBYTE)&OwningProcess,
+-                sizeof(OwningProcess),
+-                NULL,
+-                0) &&
+-            PropType == DEVPROP_TYPE_BINARY && !ProcessIsStale(&OwningProcess))
+-            continue;
+-
+-        WCHAR Name[MAX_ADAPTER_NAME] = L"<unknown>";
+-        SetupDiGetDevicePropertyW(
+-            DevInfo,
+-            &DevInfoData,
+-            &DEVPKEY_Wintun_Name,
+-            &PropType,
+-            (PBYTE)Name,
+-            MAX_ADAPTER_NAME * sizeof(Name[0]),
+-            NULL,
+-            0);
+-        if (!AdapterRemoveInstance(DevInfo, &DevInfoData))
+-        {
+-            LOG_LAST_ERROR(L"Failed to remove orphaned adapter \"%s\"", Name);
+-            continue;
+-        }
+-        LOG(WINTUN_LOG_INFO, L"Removed orphaned adapter \"%s\"", Name);
+-    }
+-    SetupDiDestroyDeviceInfoList(DevInfo);
+-}
+-
+-VOID AdapterCleanupLegacyDevices(VOID)
+-{
+-    HDEVINFO DevInfo = SetupDiGetClassDevsExW(&GUID_DEVCLASS_NET, L"ROOT\\NET", NULL, 0, NULL, NULL, NULL);
+-    if (DevInfo == INVALID_HANDLE_VALUE)
+-        return;
+-    SP_DEVINFO_DATA DevInfoData = { .cbSize = sizeof(DevInfoData) };
+-    for (DWORD EnumIndex = 0;; ++EnumIndex)
+-    {
+-        if (!SetupDiEnumDeviceInfo(DevInfo, EnumIndex, &DevInfoData))
+-        {
+-            if (GetLastError() == ERROR_NO_MORE_ITEMS)
+-                break;
+-            continue;
+-        }
+-        WCHAR HardwareIDs[0x400] = { 0 };
+-        DWORD ValueType, Size = sizeof(HardwareIDs) - sizeof(HardwareIDs[0]);
+-        if (!SetupDiGetDeviceRegistryPropertyW(
+-                DevInfo, &DevInfoData, SPDRP_HARDWAREID, &ValueType, (PBYTE)HardwareIDs, Size, &Size) ||
+-            Size > sizeof(HardwareIDs) - sizeof(HardwareIDs[0]))
+-            continue;
+-        Size /= sizeof(HardwareIDs[0]);
+-        for (WCHAR *P = HardwareIDs; P < HardwareIDs + Size; P += wcslen(P) + 1)
+-        {
+-            if (!_wcsicmp(P, WINTUN_HWID))
+-            {
+-                AdapterRemoveInstance(DevInfo, &DevInfoData);
+-                break;
+-            }
+-        }
+-    }
+-    SetupDiDestroyDeviceInfoList(DevInfo);
+-}
+\ No newline at end of file
+diff --git a/api/driver.c b/api/driver.c
+index 4ed0d76..d9ccc61 100644
+--- a/api/driver.c
++++ b/api/driver.c
+@@ -25,97 +25,6 @@
+ 
+ #pragma warning(disable : 4221) /* nonstandard: address of automatic in initializer */
+ 
+-struct _SP_DEVINFO_DATA_LIST
+-{
+-    SP_DEVINFO_DATA Data;
+-    struct _SP_DEVINFO_DATA_LIST *Next;
+-};
+-
+-static _Return_type_success_(return != FALSE)
+-BOOL
+-DisableAllOurAdapters(_In_ HDEVINFO DevInfo, _Inout_ SP_DEVINFO_DATA_LIST **DisabledAdapters)
+-{
+-    DWORD LastError = ERROR_SUCCESS;
+-    for (DWORD EnumIndex = 0;; ++EnumIndex)
+-    {
+-        SP_DEVINFO_DATA_LIST *DeviceNode = Zalloc(sizeof(*DeviceNode));
+-        if (!DeviceNode)
+-            return FALSE;
+-        DeviceNode->Data.cbSize = sizeof(SP_DEVINFO_DATA);
+-        if (!SetupDiEnumDeviceInfo(DevInfo, EnumIndex, &DeviceNode->Data))
+-        {
+-            if (GetLastError() == ERROR_NO_MORE_ITEMS)
+-            {
+-                Free(DeviceNode);
+-                break;
+-            }
+-            goto cleanupDeviceNode;
+-        }
+-
+-        DEVPROPTYPE PropType;
+-        WCHAR Name[MAX_ADAPTER_NAME] = L"<unknown>";
+-        SetupDiGetDevicePropertyW(
+-            DevInfo,
+-            &DeviceNode->Data,
+-            &DEVPKEY_Wintun_Name,
+-            &PropType,
+-            (PBYTE)Name,
+-            MAX_ADAPTER_NAME * sizeof(Name[0]),
+-            NULL,
+-            0);
+-
+-        ULONG Status, ProblemCode;
+-        if (CM_Get_DevNode_Status(&Status, &ProblemCode, DeviceNode->Data.DevInst, 0) != CR_SUCCESS ||
+-            ((Status & DN_HAS_PROBLEM) && ProblemCode == CM_PROB_DISABLED))
+-            goto cleanupDeviceNode;
+-
+-        LOG(WINTUN_LOG_INFO, L"Disabling adapter \"%s\"", Name);
+-        if (!AdapterDisableInstance(DevInfo, &DeviceNode->Data))
+-        {
+-            LOG_LAST_ERROR(L"Failed to disable adapter \"%s\"", Name);
+-            LastError = LastError != ERROR_SUCCESS ? LastError : GetLastError();
+-            goto cleanupDeviceNode;
+-        }
+-
+-        DeviceNode->Next = *DisabledAdapters;
+-        *DisabledAdapters = DeviceNode;
+-        continue;
+-
+-    cleanupDeviceNode:
+-        Free(DeviceNode);
+-    }
+-    return RET_ERROR(TRUE, LastError);
+-}
+-
+-static _Return_type_success_(return != FALSE)
+-BOOL
+-EnableAllOurAdapters(_In_ HDEVINFO DevInfo, _In_ SP_DEVINFO_DATA_LIST *AdaptersToEnable)
+-{
+-    DWORD LastError = ERROR_SUCCESS;
+-    for (SP_DEVINFO_DATA_LIST *DeviceNode = AdaptersToEnable; DeviceNode; DeviceNode = DeviceNode->Next)
+-    {
+-        DEVPROPTYPE PropType;
+-        WCHAR Name[MAX_ADAPTER_NAME] = L"<unknown>";
+-        SetupDiGetDevicePropertyW(
+-            DevInfo,
+-            &DeviceNode->Data,
+-            &DEVPKEY_Wintun_Name,
+-            &PropType,
+-            (PBYTE)Name,
+-            MAX_ADAPTER_NAME * sizeof(Name[0]),
+-            NULL,
+-            0);
+-
+-        LOG(WINTUN_LOG_INFO, L"Enabling adapter \"%s\"", Name);
+-        if (!AdapterEnableInstance(DevInfo, &DeviceNode->Data))
+-        {
+-            LOG_LAST_ERROR(L"Failed to enable adapter \"%s\"", Name);
+-            LastError = LastError != ERROR_SUCCESS ? LastError : GetLastError();
+-        }
+-    }
+-    return RET_ERROR(TRUE, LastError);
+-}
+-
+ static BOOL
+ IsNewer(
+     _In_ const FILETIME *DriverDate1,
+@@ -245,29 +154,10 @@ static BOOL EnsureWintunUnloaded(VOID)
+     return !Loaded;
+ }
+ 
+-_Use_decl_annotations_
+-VOID
+-DriverInstallDeferredCleanup(HDEVINFO DevInfoExistingAdapters, SP_DEVINFO_DATA_LIST *ExistingAdapters)
+-{
+-    if (ExistingAdapters)
+-    {
+-        EnableAllOurAdapters(DevInfoExistingAdapters, ExistingAdapters);
+-        while (ExistingAdapters)
+-        {
+-            SP_DEVINFO_DATA_LIST *Next = ExistingAdapters->Next;
+-            Free(ExistingAdapters);
+-            ExistingAdapters = Next;
+-        }
+-    }
+-    if (DevInfoExistingAdapters != INVALID_HANDLE_VALUE)
+-        SetupDiDestroyDeviceInfoList(DevInfoExistingAdapters);
+-}
+-
+ _Use_decl_annotations_
+ BOOL
+-DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST **ExistingAdaptersForCleanup)
++DriverInstall(VOID)
+ {
+-    static const FILETIME OurDriverDate = WINTUN_INF_FILETIME;
+     static const DWORDLONG OurDriverVersion = WINTUN_INF_VERSION;
+     HANDLE DriverInstallationLock = NamespaceTakeDriverInstallationMutex();
+     if (!DriverInstallationLock)
+@@ -301,8 +191,6 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
+     }
+     FILETIME DriverDate = { 0 };
+     DWORDLONG DriverVersion = 0;
+-    HDEVINFO DevInfoExistingAdapters = INVALID_HANDLE_VALUE;
+-    SP_DEVINFO_DATA_LIST *ExistingAdapters = NULL;
+     for (DWORD EnumIndex = 0;; ++EnumIndex)
+     {
+         SP_DRVINFO_DATA_W DrvInfoData = { .cbSize = sizeof(SP_DRVINFO_DATA_W) };
+@@ -310,45 +198,13 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
+         {
+             if (GetLastError() == ERROR_NO_MORE_ITEMS)
+                 break;
+-            continue;
+-        }
+-        if (IsNewer(&OurDriverDate, OurDriverVersion, &DrvInfoData.DriverDate, DrvInfoData.DriverVersion))
+-        {
+-            if (DevInfoExistingAdapters == INVALID_HANDLE_VALUE)
+-            {
+-                DevInfoExistingAdapters = SetupDiGetClassDevsExW(
+-                    &GUID_DEVCLASS_NET, WINTUN_ENUMERATOR, NULL, DIGCF_PRESENT, NULL, NULL, NULL);
+-                if (DevInfoExistingAdapters == INVALID_HANDLE_VALUE)
+-                {
+-                    LastError = LOG_LAST_ERROR(L"Failed to get present adapters");
+-                    SetupDiDestroyDriverInfoList(DevInfo, &DevInfoData, SPDIT_COMPATDRIVER);
+-                    goto cleanupExistingAdapters;
+-                }
+-                _Analysis_assume_(DevInfoExistingAdapters != NULL);
+-                DisableAllOurAdapters(DevInfoExistingAdapters, &ExistingAdapters);
+-                LOG(WINTUN_LOG_INFO, L"Waiting for existing driver to unload from kernel");
+-                if (!EnsureWintunUnloaded())
+-                    LOG(WINTUN_LOG_WARN,
+-                        L"Failed to unload existing driver, which means a reboot will likely be required");
+-            }
+-            LOG(WINTUN_LOG_INFO,
+-                L"Removing existing driver %u.%u",
+-                (DWORD)((DrvInfoData.DriverVersion & 0xffff000000000000) >> 48),
+-                (DWORD)((DrvInfoData.DriverVersion & 0x0000ffff00000000) >> 32));
+-            BYTE LargeBuffer[0x2000];
+-            DWORD Size = sizeof(LargeBuffer);
+-            SP_DRVINFO_DETAIL_DATA_W *DrvInfoDetailData = (SP_DRVINFO_DETAIL_DATA_W *)LargeBuffer;
+-            DrvInfoDetailData->cbSize = sizeof(SP_DRVINFO_DETAIL_DATA_W);
+-            if (!SetupDiGetDriverInfoDetailW(DevInfo, &DevInfoData, &DrvInfoData, DrvInfoDetailData, Size, &Size))
+-            {
+-                LOG(WINTUN_LOG_WARN, L"Failed getting adapter driver info detail");
+-                continue;
+-            }
+-            LPWSTR InfFileName = PathFindFileNameW(DrvInfoDetailData->InfFileName);
+-            if (!SetupUninstallOEMInfW(InfFileName, SUOI_FORCEDELETE, NULL))
+-                LOG_LAST_ERROR(L"Unable to remove existing driver %s", InfFileName);
+-            continue;
++            LastError = LOG_LAST_ERROR(L"Failed to enumerate compatible drivers");
++            SetupDiDestroyDriverInfoList(DevInfo, &DevInfoData, SPDIT_COMPATDRIVER);
++            goto cleanupDevInfo;
+         }
++        /* All existing Wintun devices belong to their clients, not this DLL.
++         * Reuse even an older compatible package; never disable devices, wait
++         * for a shared driver to unload or force-delete its INF to upgrade. */
+         if (!IsNewer(&DrvInfoData.DriverDate, DrvInfoData.DriverVersion, &DriverDate, DriverVersion))
+             continue;
+         DriverDate = DrvInfoData.DriverDate;
+@@ -363,7 +219,7 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
+             (DWORD)((DriverVersion & 0xffff000000000000) >> 48),
+             (DWORD)((DriverVersion & 0x0000ffff00000000) >> 32));
+         LastError = ERROR_SUCCESS;
+-        goto cleanupExistingAdapters;
++        goto cleanupDevInfo;
+     }
+ 
+     LOG(WINTUN_LOG_INFO,
+@@ -374,7 +230,7 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
+     if (!ResourceCreateTemporaryDirectory(RandomTempSubDirectory))
+     {
+         LastError = LOG_LAST_ERROR(L"Failed to create temporary folder %s", RandomTempSubDirectory);
+-        goto cleanupExistingAdapters;
++        goto cleanupDevInfo;
+     }
+ 
+     WCHAR CatPath[MAX_PATH] = { 0 };
+@@ -431,14 +287,6 @@ cleanupDelete:
+     DeleteFileW(InfPath);
+ cleanupDirectory:
+     RemoveDirectoryW(RandomTempSubDirectory);
+-cleanupExistingAdapters:
+-    if (LastError == ERROR_SUCCESS)
+-    {
+-        *DevInfoExistingAdaptersForCleanup = DevInfoExistingAdapters;
+-        *ExistingAdaptersForCleanup = ExistingAdapters;
+-    }
+-    else
+-        DriverInstallDeferredCleanup(DevInfoExistingAdapters, ExistingAdapters);
+ cleanupDevInfo:
+     SetupDiDestroyDeviceInfoList(DevInfo);
+ cleanupDriverInstallationLock:
+@@ -451,8 +299,6 @@ BOOL WINAPI WintunDeleteDriver(VOID)
+ {
+     DWORD LastError = ERROR_SUCCESS;
+ 
+-    AdapterCleanupOrphanedDevices();
+-
+     HANDLE DriverInstallationLock = NamespaceTakeDriverInstallationMutex();
+     if (!DriverInstallationLock)
+     {
+diff --git a/api/driver.h b/api/driver.h
+index dae4e9b..be77ead 100644
+--- a/api/driver.h
++++ b/api/driver.h
+@@ -11,17 +11,11 @@
+ 
+ #define WINTUN_HWID L"Wintun"
+ 
+-typedef struct _SP_DEVINFO_DATA_LIST SP_DEVINFO_DATA_LIST;
+-
+-VOID
+-DriverInstallDeferredCleanup(_In_ HDEVINFO DevInfoExistingAdapters, _In_opt_ SP_DEVINFO_DATA_LIST *ExistingAdapters);
+-
++// Reuse an installed compatible driver without upgrading/unloading shared devices.
+ _Must_inspect_result_
+ _Return_type_success_(return != FALSE)
+ BOOL
+-DriverInstall(
+-    _Out_ HDEVINFO *DevInfoExistingAdaptersForCleanup,
+-    _Out_ SP_DEVINFO_DATA_LIST **ExistingAdaptersForCleanup);
++DriverInstall(VOID);
+ 
+ /**
+  * @copydoc WINTUN_DELETE_DRIVER_FUNC
+diff --git a/api/main.c b/api/main.c
+index 032225e..60e8b31 100644
+--- a/api/main.c
++++ b/api/main.c
+@@ -121,7 +121,7 @@ DllMain(_In_ HINSTANCE hinstDLL, _In_ DWORD fdwReason, _In_ LPVOID lpvReserved)
+         }
+         EnvInit();
+         NamespaceInit();
+-        AdapterCleanupLegacyDevices();
++        /* Loading this DLL must never enumerate or remove another client's devices. */
+         break;
+ 
+     case DLL_PROCESS_DETACH:

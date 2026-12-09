@@ -67,6 +67,7 @@ foreach(app IN ITEMS wintun-socks wintun-socksw)
 endforeach()
 include(CTest)
 if(BUILD_TESTING)
+  include(cmake/wintun-policy-tests.cmake)
   add_test(NAME app-build-metadata COMMAND ${CMAKE_COMMAND}
     "-DLINKER=${CMAKE_LINKER}" "-DDEBUG_BUILD=$<IF:$<CONFIG:Debug>,1,0>"
     "-DCONSOLE=$<TARGET_FILE:wintun-socks>" "-DCONSOLE_PDB=$<TARGET_PDB_FILE:wintun-socks>"
@@ -80,7 +81,7 @@ if(BUILD_TESTING)
     -Version "${PROJECT_VERSION}" -DebugBuild "$<IF:$<CONFIG:Debug>,1,0>")
   add_test(NAME wintun-imports COMMAND ${CMAKE_COMMAND}
     "-DLINKER=${CMAKE_LINKER}"
-    "-DEXPORTS=${CMAKE_SOURCE_DIR}/api/wintun.def"
+    "-DEXPORTS=${CMAKE_SOURCE_DIR}/api/wintun.def" "-DDLL=${CMAKE_SOURCE_DIR}/wintun.dll"
     "-DCONSOLE=$<TARGET_FILE:wintun-socks>" "-DSILENT=$<TARGET_FILE:wintun-socksw>"
     -P "${CMAKE_SOURCE_DIR}/tests/wintun_imports.cmake")
   add_executable(unit-tests tests/unit_tests.cpp tests/options_tests.cpp tests/packet_tests.cpp tests/pbuf_queue_tests.cpp

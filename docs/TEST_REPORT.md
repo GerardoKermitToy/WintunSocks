@@ -1,6 +1,6 @@
 # Test report
 
-Checks were performed locally on Windows 11 x64 on 2026-12-07–2026-12-09.
+Checks were performed locally on Windows 11 x64 on 2026-12-07–2026-12-10.
 
 By default, this version requires an **explicit source IP bind**: the Wintun
 IPv4 address and optional IPv6 address have `SkipAsSource=true`.
@@ -11,6 +11,47 @@ proxy, and likewise sets `SkipAsSource=false`. The sections "Mandatory IP bindin
 new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
+
+## Foreign Wintun device preservation and signed 0.14.2 build (2026-12-10)
+
+The Wintun API fix removes automatic legacy/orphan device sweeps and automatic
+shared-driver replacement/disable/re-enable behavior. Close removes only the
+instance owned by a created adapter descriptor, not a descriptor opened on an
+existing adapter. No adapter-alias/NetworkList logic was changed for this fix.
+
+The DLL public header and export definition remain unchanged. Comparing the
+original DLL with the patched binary confirmed all **14 exported names and
+ordinals** are identical. Both applications use their original standard Wintun
+imports; no additional capability/check API is required. Upstream DLLs remain
+ABI-compatible but do not contain the safety fix.
+
+The x64 SYS was rebuilt with `/INTEGRITYCHECK`; its PE `FORCE_INTEGRITY` bit is
+set. SYS and DLL retain version **0.14.2** (numeric `0.14.2.0`). Both were signed
+using the explicitly requested Localhost Kernel Mode Driver Certificate with
+SHA-256 and a DigiCert RFC 3161 timestamp. The catalogue was regenerated after
+SYS signing, signed, and checked against SYS/INF. The SYS/INF/CAT resources
+extracted from the signed DLL match that signed package byte-for-byte.
+Authenticode `/pa` checks passed. The separate `/kp` kernel-policy check did
+**not** pass for this local
+certificate chain; no signing-policy or trust-store changes were made to work
+around it. A valid local Authenticode signature is not Microsoft production
+kernel-signing approval.
+
+Both applications and all test targets built in Release and Debug. All **8/8
+CTest suites passed** per configuration (Release 5.28 s, Debug 5.96 s), including
+`wintun-policy`, which compiles the actual patched upstream C sources with
+injected native calls. Its **33 checks** passed in each configuration without
+loading a Wintun DLL or changing real devices/drivers. PE metadata checks passed
+for the standard imports and complete original DLL export set. The signed DLL
+copies at the repository root and beside Release/Debug applications have
+identical hashes. `git diff --check` passed in both source trees.
+
+Artifacts and build/signature logs: `build/wintun-owned/`. API comparison:
+`build/wintun-owned/abi-verification.json`. The source patch and reproduction
+steps are in [Wintun ownership safety](WINTUN_OWNERSHIP.md).
+
+No rebuilt driver was installed or loaded; no live adapter/route tests were run.
+Preservation of real third-party VPN devices was not tested on the live machine.
 
 ## Configuration files and named profiles (2026-12-09)
 

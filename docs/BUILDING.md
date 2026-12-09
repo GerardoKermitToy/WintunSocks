@@ -28,11 +28,16 @@ git submodule update --init --recursive
 
 ## Release build
 
-Place an official, architecture-matched `wintun.dll` in the repository root
-before configuring if you want the build to copy it beside the applications and
-test executables. The DLL is not needed to build: CMake generates the MSVC import
-library from `api/wintun.def`. It is needed at startup by the applications and
-any tests that link adapter code.
+Place the architecture-matched, ownership-safe `wintun.dll` in the repository
+root before configuring if you want the build to copy it beside applications
+and test executables. See [Wintun ownership safety](WINTUN_OWNERSHIP.md) for the
+source patch, API-only build and unchanged embedded driver package. The
+application keeps the standard Wintun ABI, without additional exports or runtime
+capability checks. Upstream DLLs remain API-compatible but retain their global
+cleanup behavior: use the patched DLL to avoid deleting other clients' devices.
+The DLL is not needed to build: CMake generates the MSVC import library from
+`api/wintun.def`. It is needed at startup by applications and tests linking
+adapter code.
 
 ```powershell
 cmake --preset vs2026
@@ -111,6 +116,10 @@ application PDBs, filename-only CodeView references and DLL runtime imports.
 The resolver tests inject native calls rather than performing real DNS queries.
 The options tests inject INI contents and verify merging, profiles, credentials,
 validation and legacy CLI behavior without file discovery or network traffic.
+With `-DWINTUN_SOURCE_DIR=C:/wintun_src`, the additional `wintun-policy` suite
+compiles the patched upstream API with injected native calls to verify device
+ownership and shared-driver preservation, without loading a DLL or creating
+adapters. See [Wintun ownership safety](WINTUN_OWNERSHIP.md).
 
 For process-level configuration tests of both EXEs in Release/Debug:
 

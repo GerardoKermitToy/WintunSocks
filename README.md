@@ -16,9 +16,10 @@ Two applications are available, with the same command-line options:
 - **Microsoft Visual C++ Redistributable (v14)** matching the EXE's architecture
   (x64 for the supplied build presets).
 - A reachable **SOCKS5 proxy**. UDP traffic also requires UDP support on the proxy.
-- The official **`wintun.dll`**, matching the application's architecture, placed
-  **beside the EXE**. A missing or incompatible DLL prevents startup, including
-  `--help` and `--version`.
+- An architecture-matched **`wintun.dll`**, placed **beside the EXE**. Use the
+  [patched DLL](docs/WINTUN_OWNERSHIP.md) to prevent Wintun's automatic cleanup
+  from deleting other clients' devices. The application uses the standard
+  Wintun API; it does not detect whether the DLL contains this fix.
 
 No separate tun2socks, Go or Python installation is needed to run the application.
 

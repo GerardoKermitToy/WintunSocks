@@ -58,7 +58,7 @@ Keys use option names without --; booleans are true/false; passwords use passwor
 The first route/bypass setting in a higher layer replaces the inherited list.
 No automatic file discovery or reload. --check-config does not test proxy connectivity.
 
-Requires Administrator, SOCKS5 over IPv4/IPv6, matching wintun.dll beside the executable.
+Requires Administrator, SOCKS5 over IPv4/IPv6, ownership-safe wintun.dll beside the executable.
 Proxy accepts DNS names, IPv4:PORT and [IPv6]:PORT (optional numeric %scope).
 With --default-route the proxy IP is resolved once, before Wintun, and pinned.
 Otherwise each new TCP connection / UDP association uses a system lookup (normal OS cache).

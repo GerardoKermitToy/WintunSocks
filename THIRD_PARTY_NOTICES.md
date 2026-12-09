@@ -46,5 +46,13 @@ Upstream: https://www.wintun.net/ and https://github.com/WireGuard/wintun
 `GPL-2.0 OR MIT`, copyright (c) 2018-2021 WireGuard LLC. All Rights Reserved.
 The application directly imports the user's `wintun.dll` through an MSVC import
 library generated from `api/wintun.def`; the DLL is not committed or fetched by
-this project. Wintun DLL/driver distribution has its own licensing
-conditions; retain the license from the corresponding official Wintun package.
+this project. The adapter ownership fix is implemented by
+[patches/wintun-ownership.patch](patches/wintun-ownership.patch) against upstream
+commit `ec0a6b98456fe1ba52567bb2add4bbf5f64315a1`. The patched API C sources and
+the offline policy test harness are GPL-2.0; preserve the upstream copyright
+headers and provide the corresponding source and GPLv2 license when distributing
+the modified DLL. This is a modified API build, not an official Wintun release.
+The API-only helper preserves the supplied embedded driver package unchanged;
+the explicit signed-build helper rebuilds and signs the driver and catalogue.
+Retain the corresponding driver distribution license. Do not represent the
+modified DLL as an official Wintun-signed binary.
