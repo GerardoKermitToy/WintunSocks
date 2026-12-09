@@ -1,0 +1,265 @@
+# Application integration
+
+This reference is for applications and controllers integrating with wintun-socks.
+For ordinary command-line use, see [README.md](../README.md); for builds and tests,
+see [BUILDING.md](BUILDING.md).
+
+## Adapter identity
+
+For a proxy without authentication or `--ipv6`, the interface alias is derived
+from its host and port. For example, `192.168.219.144:10826` produces
+`192_168_219_144_10826`.
+
+ASCII letters in the host are lowercased; each UTF-8 byte other than an ASCII
+letter, digit or hyphen becomes `_`. The host portion is truncated to 100 bytes.
+Thus `Proxy.EXAMPLE:1080` and `proxy.example:1080` share the
+`proxy_example_1080` interface and notification names. The resolver input is not
+changed.
+
+With authentication or `--ipv6`, append `_XXXXXXXX`: eight uppercase hexadecimal
+digits of CRC32/IEEE over:
+
+```text
+UTF-8(username) + 0x00 + UTF-8(password) + 0x00 + ipv6
+```
+
+`ipv6` is one byte: `0x00` without `--ipv6`, or `0x01` with it. For
+`127.0.0.1:1234`, the aliases are:
+
+| Credentials | IPv6 enabled | Alias |
+| --- | --- | --- |
+| None | No | `127_0_0_1_1234` |
+| None | Yes | `127_0_0_1_1234_8846E984` |
+| Username `user`, password `password` | No | `127_0_0_1_1234_6E081DCC` |
+| Username `user`, password `password` | Yes | `127_0_0_1_1234_190F2D5A` |
+
+The suffix is also part of the Stop/Completed event names and instance mutex.
+Proxy transport family does not select the IPv6 flag: only `--ipv6` enables
+tunneled IPv6. The checksum is an identifier, not encryption or a security
+boundary. This format replaces the credentials-only checksum; update external
+controllers together with the application, and stop old instances before
+replacing them.
+
+An existing interface with the same alias is never modified or adopted.
+The application acquires:
+
+```text
+Global\WintunSocks.Instance.<lowercase-interface-alias>
+```
+
+before DNS, stale-profile cleanup or adapter creation, and holds ownership
+through all cleanup. A duplicate is rejected with exit code `1` before changing
+an active instance's events. Mutex ownership, not existence of an observer's
+handle, identifies an active run. An unowned or abandoned mutex is reusable;
+an existing adapter still causes startup refusal.
+
+## Socket binding
+
+By default, adapter addresses use `SkipAsSource=true`. Selecting the interface
+alone is insufficient: a client must bind to the adapter's specific source IP.
+The console application prints the address and interface index at startup.
+
+An IPv4 example:
+
+```cpp
+NET_LUID luid{};
+DWORD error = ConvertInterfaceAliasToLuid(L"192_168_219_144_10812", &luid);
+if (error) throw std::runtime_error("Interface alias not found");
+NET_IFINDEX index = 0;
+error = ConvertInterfaceLuidToIndex(&luid, &index);
+if (error) throw std::runtime_error("Interface index not found");
+DWORD iface = htonl(index); // IP_UNICAST_IF takes network byte order
+if (setsockopt(s, IPPROTO_IP, IP_UNICAST_IF,
+              reinterpret_cast<const char*>(&iface), sizeof(iface)))
+    throw std::runtime_error("IP_UNICAST_IF failed");
+sockaddr_in local{};
+local.sin_family = AF_INET;
+local.sin_addr.s_addr = wintun_ipv4_network_order; // the adapter's IPv4 address
+local.sin_port = 0;
+if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)))
+    throw std::runtime_error("Wintun source bind failed");
+// Only after a successful bind: connect / sendto the destination.
+```
+
+Create the socket with `AF_INET`. `setsockopt(IP_UNICAST_IF)` takes network byte
+order, while `getsockopt(IP_UNICAST_IF)` returns the index in host byte order.
+The internal `bind_to_adapter(socket, index, source)` helper requires a specific
+source, rejects wildcard addresses and never falls back to automatic selection
+on a binding error.
+
+For IPv6, create an `AF_INET6` socket and use `IPV6_UNICAST_IF` with **host byte
+order**, plus a bind to the adapter's ULA:
+
+```cpp
+DWORD iface = wintun_if_index; // no htonl; resolve the index from the alias
+if (setsockopt(s, IPPROTO_IPV6, IPV6_UNICAST_IF,
+              reinterpret_cast<const char*>(&iface), sizeof(iface)))
+    throw std::runtime_error("IPV6_UNICAST_IF failed");
+sockaddr_in6 local{};
+local.sin6_family = AF_INET6;
+local.sin6_addr = wintun_ipv6; // the adapter's specific ULA
+if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)))
+    throw std::runtime_error("Wintun IPv6 source bind failed");
+```
+
+`--no-skip-as-source` permits automatic source selection for both enabled
+families but does not increase route priority. `--default-route` implies this
+setting. Selecting an interface does not create a route to an otherwise
+unreachable destination; the application's defaults provide the tunnel routes.
+All modes require a pre-existing route to the proxy, not to the tunneled targets.
+
+IPv6 destinations may be global unicast or ULA. Link-local/scoped, multicast,
+loopback, IPv4-mapped addresses and IPv6 jumbograms are unsupported. SOCKS5 does
+not carry a scope ID for tunneled destinations.
+
+## Proxy resolution and routing
+
+Before creating Wintun, the application resolves the proxy and selects its
+original outbound interface and source address. With `--default-route`, that
+proxy IP is pinned for the run. Without it, every new TCP CONNECT or UDP
+ASSOCIATE control connection performs a cancellable system lookup, using normal
+OS caching and system result order. The connections remain bound to the original
+outbound interface; separate UDP relay addresses also use that interface.
+Restart if the outbound interface changes.
+
+SOCKS and UDP relay transport independently support IPv4 and IPv6. Relay
+hostnames use asynchronous system resolution under the 15-second handshake
+deadline, without blocking other flows. Failed SOCKS operations never connect
+directly to the target.
+
+Adapter addresses have host prefixes `/32` and `/128`. Random RFC1918 `/24` and
+ULA `/64` pools are only for address selection; they do not create connected
+routes for neighboring addresses. Only the created adapter's bindings and
+name-registration settings are changed. Requested IP bindings stay enabled;
+NetBIOS, DNS registration, LLMNR, mDNS and optional non-IP bindings are disabled.
+Other interfaces, global services and firewall rules are not modified.
+
+Without `--default-route`, default metrics are chosen once at startup:
+
+```text
+M = max(5000,
+        highest active enabled-family interface metric + 1000,
+        highest active enabled-family default-route effective metric + 1000)
+
+Wintun InterfaceMetric = M
+Wintun default RouteMetric = M
+Wintun default effective metric = 2 * M
+```
+
+IPv4 is always included; `--ipv6` also includes IPv6 interfaces/defaults in the
+calculation and adds `::/0`. High metrics preserve the priority of existing
+defaults, but are not a kill switch if those defaults disappear.
+
+Preferred-default setup proceeds as follows:
+
+1. Resolve the original proxy path and every requested numeric bypass host
+   before creating Wintun. A bypass without an existing route fails before setup.
+2. Install the proxy's `/32` or `/128` exception and requested bypass host routes
+   through their original interfaces and next hops, before changing defaults.
+   Existing matching host routes are neither modified nor adopted.
+3. Install Wintun `/0` defaults with interface metric `1` and route metric `0`.
+   For enabled families only, temporarily raise conflicting active defaults'
+   RouteMetrics to make their effective metric `2`. Original interface metrics
+   and automatic-metric settings are unchanged; there are no split `/1` routes.
+4. Verify priority and preservation of proxy/bypass paths before publishing
+   readiness. SOCKS sockets also stay bound to the original interface and source.
+5. On graceful stop or setup error, remove owned Wintun defaults, restore only
+   still-applied metric edits, then remove owned bypasses. Preserve externally
+   changed metrics/owners and other current route fields. Never recreate an
+   externally removed route or remove a pre-existing host route.
+
+The rollback journal does not restore an entire routing-table snapshot.
+More-specific routes still win. IPv6 bypasses do not require `--ipv6`, while an
+identical explicit IPv4 `/32` tunnel route conflicts with a bypass.
+
+## Readiness notification
+
+Both versions use a named manual-reset event:
+
+```text
+Global\WintunSocks.Completed.<interface-alias>
+```
+
+Observers may create it before launch, initially unsignaled, and wait on the
+same handle. `OpenEventW` cannot open a nonexistent object: use
+`CreateEventW(nullptr, TRUE, FALSE, name)` or `CreateEventExW` first. Late
+wait-only observers need `SYNCHRONIZE` access. All creators must use manual-reset
+events with a DACL permitting the application to modify them. The application
+does not broaden permissions or change the existing event type. Observers must
+not set/reset the event during an active run.
+
+After acquiring the instance mutex, the application creates/opens both events
+and resets signals left by an earlier run. `Completed` is set explicitly only
+after DNS, interface configuration, route verification and bridge initialization
+succeed. Startup errors and cancellation never signal readiness. Event existence
+alone is not readiness; use a timeout and also watch the process.
+
+For example, create/open the event from elevated PowerShell before launching an
+unauthenticated IPv4 instance for `127.0.0.1:1080`, then wait up to 30 seconds:
+
+```powershell
+$event = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, 'Global\WintunSocks.Completed.127_0_0_1_1080')
+try { $event.WaitOne(30000) } finally { $event.Dispose() }
+```
+
+`Completed` means initialization succeeded, **not** self-test success, proxy
+reachability, process exit or cleanup completion. It remains signaled during
+graceful cleanup and is reset at the end, before mutex ownership is released.
+Handles can be retained across restarts. An abnormal exit may leave readiness
+signaled until the next claim, so a signal alone does not prove that a process
+is alive or that a new run has started.
+
+## Stopping from another process
+
+The named manual-reset stop event is:
+
+```text
+Global\WintunSocks.Stop.<interface-alias>
+```
+
+Both events are prepared after argument validation and the instance claim,
+before DNS or adapter creation. They are not created by the application for
+`--help`, `--version`, invalid arguments or loader failures; observers may
+independently pre-create them. The console version prints the exact name.
+
+A controller calls `OpenEventW(EVENT_MODIFY_STATE, FALSE, name)`, then `SetEvent`
+and `CloseHandle`. Opening the event alone does not stop the application.
+A controller may also pre-create a manual-reset event. Stop signals sent before
+the new instance claims the adapter are discarded during that claim; signals
+afterward cancel setup and normal operation. To stop a fully initialized run,
+wait for `Completed` first. The default DACL is not relaxed; the controller
+usually also needs elevation.
+
+For an unauthenticated IPv4 instance for `127.0.0.1:1080`:
+
+```powershell
+$event = [System.Threading.EventWaitHandle]::OpenExisting('Global\WintunSocks.Stop.127_0_0_1_1080')
+try { [void]$event.Set() } finally { $event.Dispose() }
+```
+
+The signal requests ordinary graceful cleanup and exit code `0`. `SetEvent`
+acknowledges command delivery, not cleanup completion: wait for **the process**
+to exit. Both events remain open until cleanup ends; external retained handles
+do not prevent restart. Foreign kernel object types at event/mutex names or
+insufficient access cause startup failure without adopting the foreign object.
+
+## Shutdown and Windows profile cleanup
+
+The console version also handles Ctrl+C/Ctrl+Break. Both versions handle
+`WM_CLOSE`, Windows shutdown/restart and logoff through an invisible top-level
+window. A canceled shutdown does not stop the application. Confirmed Windows
+shutdown uses a shared four-second cleanup budget; named-event stops use the
+ordinary cleanup limits.
+
+Bridge sessions close first, routes are rolled back, then the adapter and
+provably owned NetworkList profiles/signatures are removed. Normal cleanup
+preserves pre-existing, active, shared, ambiguous and domain-managed records.
+Stale cleanup additionally requires exact adapter-derived identity,
+corroborating unmanaged signatures, a disconnected NLM network and absent
+associated adapters. This is not a broad name-based registry sweep. When safe
+ownership cannot be established or the cleanup budget expires, the record is
+retained. The application does not restart Windows networking services.
+
+Forced termination, a crash or power loss cannot guarantee cleanup. See
+[TEST_REPORT.md](TEST_REPORT.md) for verified ownership/shutdown scenarios and
+historical behavior changes.

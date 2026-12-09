@@ -1,0 +1,6 @@
+/build/
+/.vs/
+/CMakeUserPresets.json
+/wintun.dll
+*.log
+*.user

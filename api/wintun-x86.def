@@ -1,0 +1,13 @@
+LIBRARY wintun.dll
+EXPORTS
+    WintunCreateAdapter@12 EXPORTAS WintunCreateAdapter
+    WintunCloseAdapter@4 EXPORTAS WintunCloseAdapter
+    WintunGetAdapterLUID@8 EXPORTAS WintunGetAdapterLUID
+    WintunStartSession@8 EXPORTAS WintunStartSession
+    WintunEndSession@4 EXPORTAS WintunEndSession
+    WintunGetReadWaitEvent@4 EXPORTAS WintunGetReadWaitEvent
+    WintunReceivePacket@8 EXPORTAS WintunReceivePacket
+    WintunReleaseReceivePacket@8 EXPORTAS WintunReleaseReceivePacket
+    WintunAllocateSendPacket@8 EXPORTAS WintunAllocateSendPacket
+    WintunSendPacket@8 EXPORTAS WintunSendPacket
+    WintunSetLogger@4 EXPORTAS WintunSetLogger

@@ -1,0 +1,118 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Build and tests
+
+This is a Windows-only C++20 project using MSVC, the Windows SDK and the DLL MSVC runtime (`/MD`, `/MDd` in Debug). All compiled targets use `/arch:SSE4.2`; optimized configurations use `/GL` and `/LTCG`. Both applications generate full optimized-build PDBs and embed only the PDB filename with `/PDBALTPATH:%_PDB%`. The runtime target is the latest Windows 11; the bridge uses native socket-state IOCP notifications (`ProcessSocketNotifications`), not a legacy OS fallback. CMake requires Windows/MSVC; Linux and MinGW builds are not supported. Run commands from the repository root in PowerShell. CMake >= 3.25 is required, but the VS2026 preset also needs a CMake version supporting the Visual Studio 18 generator.
+
+Initialize the pinned lwIP submodule once:
+
+```powershell
+git submodule update --init --recursive
+```
+
+Configure, build and test the default x64 Visual Studio 2026 preset:
+
+```powershell
+cmake --preset vs2026
+cmake --build --preset release --parallel
+ctest --preset release
+cmake --build --preset debug --parallel
+ctest --preset debug
+```
+
+Visual Studio 2022 is also supported:
+
+```powershell
+cmake --preset vs2022
+cmake --build --preset release-vs2022 --parallel
+ctest --test-dir build/vs2022 -C Release --output-on-failure
+```
+
+Build only the test executables, or run one CTest suite:
+
+```powershell
+cmake --build --preset release --target unit-tests memory-tests shutdown-tests loopback-tests --parallel
+ctest --preset release -R '^unit$'
+ctest --preset release -R '^shutdown$'
+```
+
+The C++ executables use an internal check counter rather than a test framework with individually selectable cases. `unit`, `memory`, `shutdown` and `loopback` are the C++ CTest test names; `wintun-imports` checks both applications' PE import tables without executing them, and `app-version` uses Windows PowerShell to check both VERSIONINFO resources without loading or running the applications. `app-build-metadata` checks PDB existence, filename-only CodeView references and MSVC DLL runtime imports. None creates a Wintun adapter or modifies routes. `unit`, `memory` and `shutdown` send no network traffic; `loopback` uses only connected loopback TCP sockets and local `localhost` resolution, never remote targets or external DNS. The resolver tests use injected native calls, not real DNS. `memory` accounts for C++ allocations, exercises burst-to-small-live-state reclamation and injects allocation failures, including after native FormatMessage allocation. There is no separate formatter/linter target; project C++ targets compile with `/W4 /permissive- /utf-8`. Check patch whitespace with `git diff --check`.
+
+## Running and live verification
+
+Both applications require administrator privileges and an official architecture-matched `wintun.dll` **beside the executable**. Wintun is a direct DLL import, resolved by the Windows loader before application startup (including `--help` and `--version`), with no runtime symbol lookup or delay loading. A missing/incompatible DLL or missing export is a Windows loader failure, not application exit code 1. CMake generates the MSVC import library from `api/wintun.def` without requiring the DLL to build; if a root DLL exists at configure time, the build copies it beside applications and test executables. Tests that link adapter code also need the DLL at startup but still create no adapters. The DLL and `build/` are Git-ignored.
+
+`wintun-socks.exe` is the console application. `wintun-socksw.exe` is the Windows-subsystem application built from the same `main.cpp` with `WINTUN_SILENT`; it must not allocate a console or emit stdout/stderr, file logs, Wintun logs or lwIP diagnostics, including on errors and `--help`. Exit codes are 0 for normal/graceful completion or successful self-test, 1 for application/setup errors, and 2 for failed live self-tests.
+
+Inspect CLI help or create a short-lived adapter (replace the sample proxy with the intended SOCKS5 server):
+
+```powershell
+.\build\vs2026\Release\wintun-socks.exe --help
+.\build\vs2026\Release\wintun-socks.exe 127.0.0.1:1080 --run-seconds 10
+```
+
+Live verification is separate from CTest and must run elevated. These commands create real adapters and routes; run them **serially**, never concurrently with each other or another instance using the same proxy/adapter alias:
+
+```powershell
+.\tests\adapter_settings.ps1
+python -I -W error::SyntaxWarning .\tests\lifecycle.py
+python -I -W error::SyntaxWarning .\tests\routing.py
+```
+
+`adapter_settings.ps1` independently checks adapter configuration and other interfaces' settings. `lifecycle.py` checks both applications in Release/Debug, real IPv4/IPv6 SOCKS traffic, named events, graceful shutdown and NetworkList cleanup using isolated registry fixtures. `routing.py` tests automatic source selection, preferred defaults, existing host routes, mixed IPv4/IPv6 bypasses and rollback after readiness failure. Its override fixture temporarily lowers an original IPv4 interface metric and default RouteMetric, restoring both and AutomaticMetric afterward; the application itself only changes necessary default RouteMetrics. **The routing suite temporarily changes system-wide default routing.** Python is test tooling only, not an application dependency. Artifacts are written under `build/`.
+
+The Python suites accept `--configs`, `--apps`, `--proxy-v4` and `--proxy-v6`. Their default proxies are documented in docs/BUILDING.md and may not be available on another machine. Run a single routing scenario with:
+
+```powershell
+python -I .\tests\routing.py --configs Release --apps wintun-socks --cases default-v4
+```
+
+For local regression/performance checks, use the self-contained loopback SOCKS5 fixture instead of the historical LAN proxy defaults. It reflects only documentation-address traffic, never contacts remote targets, and checks real IPv4/IPv6 TCP/UDP, half-close, ICMP delivery and cleanup. `--proxy-transport ipv4|ipv6|hostname` selects numeric IPv4 (default), numeric IPv6, or localhost system resolution for the proxy; this is independent of the tunneled destination families:
+
+```powershell
+python -I -W error::SyntaxWarning .\tests\local_proxy.py --config Release
+```
+
+```powershell
+python -I -W error::SyntaxWarning .\tests\local_proxy.py --config Debug --auth
+```
+
+For separate CPU measurements of ordinary and fragmented UDP, add `--udp-matrix --udp-payload-sizes 64 --udp-rounds 256` and repeat in fresh processes for sizes 512, 1400 and 3016. Each size is measured independently for IPv4 and IPv6 with case-specific warmup outside the timer; the default mixed-family 3016-byte regression workload remains unchanged. Extended combined runs exposed a Wintun 0.14.1 receive-ring missed-wakeup race, confirmed by a nonempty published ring with Alertable=1 and release of the original reply after unrelated traffic. It is an upstream DLL/driver defect, not a resolved application bug; never hide it with retries/keepalives or access opaque session fields in production. See `docs/UDP_DIAGNOSIS.md`. The fixture verifies both interface MTUs before classifying fragmentation and records executable/fixture/Wintun hashes, CPU model and Windows build. Old-host measurements are obsolete after the hardware change.
+
+`--cpu-profile` records just the UDP interval with the bundled sampled-only `tests/udp_cpu.wprp` (no context-switch stack collection). It uses a unique WPR instance and stops only that instance; a failed start never stops someone else's recording. PDB generation during trace merge is skipped. Use an optimized build with matching PDBs for function attribution; retain ETL locally. `--diagnostics` saves relay counters and, only after a timeout, checks whether unrelated traffic releases the original missing reply; the test still fails. Disable profiling and diagnostics for comparative timing. `run.json`/console output and cleanup checks are retained on exceptional exits as well as success. Run `python -I tests/local_proxy_tests.py` to check the fixture helpers without adapters or network traffic.
+
+`--flows`, `--bytes`, `--udp-rounds`, `--udp-payload-sizes` and `--seconds` choose the **test workload**, not application quotas. `--executable` selects a preserved baseline binary. Run serially and elevated like the other live suites. Results and process-only CPU/private-memory samples are written under `build/local-proxy-*`. See `docs/PERFORMANCE.md` for methodology and measured limitations.
+
+The built-in `--self-test` sends source-bound HTTP and DNS over TCP/UDP through the selected proxy; adding `--ipv6` tests both families. It is not equivalent to testing automatic source selection, which is covered by `routing.py`.
+
+## Architecture and invariants
+
+### Data plane
+
+Windows routes packets into Wintun. `Bridge` validates packets and feeds its private, single-threaded lwIP raw-API stack, then services nonblocking Winsock connections in the main event loop. IPv6 fragments are admitted only after their first fragment proves a TCP/UDP extension chain; out-of-order tails wait in a dynamically allocated, expiring queue with no count/byte quota. Actual IP reassembly remains in lwIP. TCP flows use SOCKS5 CONNECT with half-close/backpressure handling. Each UDP 5-tuple owns a UDP ASSOCIATE TCP control session and a separate UDP socket. SOCKS transport and UDP relays independently support IPv4 and IPv6; tunneled IPv6 destinations use ATYP=4. Failed SOCKS operations never fall back to direct target connections. Detected UDP association/control/relay failures send a rate-limited IPv4 ICMP or ICMPv6 Port Unreachable to the local sender, quoting the last accepted datagram; idle expiry, congestion drops and shutdown do not. SOCKS5 UDP cannot report individual remote delivery failures.
+
+The bridge sleeps on a single IOCP for socket readiness, Wintun input and stop notifications. Proxy names (without `--default-route`) and SOCKS UDP relay hostnames use cancellable overlapped `GetAddrInfoExW` with standard system namespaces and AF_UNSPEC, bounded by the handshake deadline; the existing 250 ms maintenance pass consumes completed results on the event-loop thread. Retired queries retain their native storage through cancellation, and bridge teardown joins outstanding queries before Winsock cleanup. Only ready flows and changed registrations enter the hot path; an ordinary maintenance pass handles idle deadlines and allocation retries. Do not assume removing the post-progress drain pass or batching Wintun publication improves CPU: both were measured on the new host and rejected because some UDP cases worsened. Commit each allocated Wintun packet immediately and exactly once. Thread-pool waits post only event notifications; they never call lwIP or access flow data. Socket handles/completion keys remain owned until `SOCK_NOTIFY_EVENT_REMOVE` is dequeued, preventing stale keys and handle reuse. Normal TCP upstream data stays in owned receive pbufs until Winsock accepts it; acknowledge it with `tcp_recved` only afterward. UDP readiness must survive fairness batches until `recv` returns `WSAEWOULDBLOCK`; persistent edge registrations must be installed before the first send and remain enabled until retirement. UDP flow lookup and IPv6 fragment admission use dynamic hash tables, with deadline-gated fragment expiration.
+
+The bridge has no count/byte quotas on TCP/UDP flows, queues or IPv6 fragment metadata. lwIP uses heap allocation, no listen-backlog cap or out-of-order TCP queue quotas, and quota-free IP reassembly; protocol windows, format/API integer bounds, packet sizes, idle/fragment timeouts, event-loop work batches and ICMP rate limiting still apply. Resource exhaustion may cause allocation/socket failures, packet loss or process termination.
+
+`proxy_support` contains Windows networking, protocol/SOCKS helpers and lifecycle support. `proxy_core` adds the bridge and live self-tests and links lwIP. `cmake/lwip.cmake` generates adaptations of six pinned upstream files into the build tree: transparent destinations/wildcard listeners plus quota-free IPv4/IPv6 reassembly with size_t aggregate counters. Do not edit the submodule to implement those changes; configure intentionally fails if the exact upstream replacements no longer match. The private lwIP default netif does not itself change Windows default routing.
+
+### Setup and routing
+
+`main.cpp` resolves the proxy and captures its outbound interface, explicit source and route **before** creating Wintun. Proxy syntax accepts DNS names, IPv4:port and [IPv6%numeric-scope]:port, with optional socks5://. With `--default-route`, the selected IP is pinned for the run; without it, every new TCP/UDP control connection performs a fresh system lookup (normal OS caching), trying results in system order on connect failure while remaining bound to the original outbound interface. All modes require an existing route only to the proxy, not to arbitrary diagnostic targets: a LAN-only host may have no default until Wintun supplies it. Low-priority mode verifies preservation of diagnostic routes only when they existed before setup. `Adapter` owns the Wintun logger callback, adapter/session and profile tracking. It chooses random RFC1918 and optional RFC4193 ULA addresses from pools that do not overlap active interface prefixes, but configures host-only IPv4 /32 and IPv6 /128 addresses; the /24 and /64 selection pools must not become connected routes. Binding changes can restart the adapter, so IP configuration is applied again afterward. Only this adapter is changed: requested IP bindings stay enabled, while NetBIOS, DNS registration, LLMNR and mDNS are disabled.
+
+Without new flags, addresses use `SkipAsSource=true` and on-link defaults rank below all active defaults. Clients must explicitly bind the Wintun source IP; interface selection alone is insufficient. `--no-skip-as-source` permits automatic source selection for both enabled families without changing route priority. `--default-route` implies `SkipAsSource=false` and uses real /0 defaults with interface metric 1 and route metric 0. Conflicting active defaults of enabled families (effective metric <= 1) have only their RouteMetric temporarily raised to make the effective metric 2; original interface metrics and automatic-metric settings never change. More-specific existing routes still win; IPv6 defaults are installed only with `--ipv6`.
+
+`--bypass-addresses IP,...` requires `--default-route`. Resolve the original interface, source and next hop for each numeric IPv4/IPv6 host before creating Wintun; fail before setup if any requested host has no route. Install /32 and /128 exceptions, plus the automatic /32 or /128 proxy exception, before changing defaults. Existing matching host routes are neither modified nor adopted. Bypass hosts are excluded from random address-selection pools. A broader explicit `--route` may coexist with a bypass; an identical explicit /32 is a conflict. IPv6 bypasses do not require `--ipv6`.
+
+SOCKS TCP/UDP sockets are additionally bound to the original outbound interface and source, including separate relay addresses. `RouteChanges` reserves journal storage before native mutations and undoes changes in reverse order: remove preferred defaults, restore changed old metrics, then remove owned bypasses. Restore only still-applied metric edits, using current native rows to preserve lifetimes/other fields; never recreate externally removed routes or overwrite externally changed metrics/owners. Never remove a route that this instance did not create. Invariant snapshots normalize only journaled, still-applied metric edits. Injected route APIs test this without modifying system routes.
+
+### Shutdown and ownership
+
+RAII destruction order is significant: bridge flows close first, routes are removed next, then the Wintun session/adapter and provably owned NetworkList records are cleaned up. `Shutdown` outlives all of them. A hidden top-level window handles WM_CLOSE and Windows logoff/shutdown; console builds also handle Ctrl events. Windows shutdown applies a shared four-second cleanup budget; normal named-event stops use ordinary cleanup limits.
+
+`Shutdown::claim_adapter` acquires `Global\WintunSocks.Instance.<lowercase-adapter-alias>` before DNS, stale-profile cleanup or adapter creation and holds mutex ownership through all cleanup. Reject a duplicate based on a zero-time mutex wait, not `ERROR_ALREADY_EXISTS`: an unowned or abandoned mutex is reusable even if observers retain handles. Keep the separate existing-interface refusal. Only after acquiring the mutex may this instance create/open and reset `Global\WintunSocks.Stop.<adapter-alias>` and `Global\WintunSocks.Completed.<adapter-alias>`. External processes may pre-create manual-reset, initially unsignaled events and wait before launch, or retain handles across restarts; do not relax their DACLs. Stop signals after the startup reset cancel setup and normal operation; OpenEvent alone does not stop anything. Explicitly SetEvent on Completed only after routes and bridge initialization succeed, never on failed/canceled startup; event existence is not readiness. Completed reports readiness, not self-test success, process exit or cleanup completion; reset it at the end of normal cleanup while still owning the mutex. After a crash it may remain signaled until the next claim, so observers must also track the process. Registered wait callbacks must finish before their context and handles are destroyed, and the mutex is released last.
+
+NetworkList cleanup is ownership-sensitive, not a broad name-based registry sweep. Runtime cleanup removes only newly created profiles/signatures with confirmed ownership; stale cleanup additionally requires exact adapter-derived identity, corroborating unmanaged signatures, a disconnected NLM network and absent associated adapters. Preserve ambiguous, active, shared and domain-managed records. See docs/INTEGRATION.md for controller and cleanup details and docs/TEST_REPORT.md for verified scenarios and historical behavior changes.

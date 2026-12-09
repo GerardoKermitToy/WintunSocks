@@ -1,0 +1,150 @@
+#pragma once
+#include "common.hpp"
+#include "network_profiles.hpp"
+#include "wintun_imports.hpp"
+#include <iphlpapi.h>
+#include <memory>
+#include <optional>
+
+namespace ws {
+struct Outbound {
+    Endpoint proxy;
+    Endpoint source;
+    NET_IFINDEX index = 0;
+    MIB_IPFORWARD_ROW2 route{}; // Snapshot before Wintun changes routing.
+    static Outbound find(Endpoint proxy, NET_IFINDEX interface_index = 0);
+    static Outbound find(std::span<const Endpoint> addresses, NET_IFINDEX interface_index = 0);
+    Socket socket(int type) const;
+};
+std::vector<Cidr> active_subnets();
+Cidr choose_private_subnet(std::span<const Cidr> occupied, uint32_t seed);
+std::vector<Cidr6> active_subnets6();
+Cidr6 choose_private_subnet6(std::span<const Cidr6> occupied, Ipv6Address seed);
+struct RouteSelection {
+    Endpoint source;
+    NET_IFINDEX index = 0;
+    bool operator==(const RouteSelection&) const = default;
+};
+std::optional<RouteSelection> best_route(Endpoint destination);
+// A diagnostic target need not be reachable before Wintun supplies a route.
+bool preserves_existing_route(const std::optional<RouteSelection>& before, const std::optional<RouteSelection>& after);
+std::vector<std::string> default_routes(NET_IFINDEX exclude = 0);
+// Configure only this interface; throw if the requested state cannot be verified.
+void configure_ip_bindings(const NET_LUID& luid, bool ipv6 = false, HANDLE stop = nullptr);
+void disable_adapter_name_services(const NET_LUID& luid);
+void disable_netbios(const NET_LUID& luid, HANDLE stop = nullptr);
+class WintunLogger {
+public:
+    WintunLogger();
+    ~WintunLogger();
+    WintunLogger(const WintunLogger&) = delete;
+    WintunLogger& operator=(const WintunLogger&) = delete;
+};
+struct AdapterOptions {
+    bool ipv6 = false;
+    bool skip_as_source = true;
+    bool default_route = false;
+    std::vector<Endpoint> bypass_addresses;
+};
+// Numeric host addresses only; duplicates in a comma-separated list are collapsed.
+std::vector<Endpoint> parse_bypass_addresses(std::string_view text);
+struct RoutePath {
+    Endpoint destination;
+    Endpoint source;
+    MIB_IPFORWARD_ROW2 route{};
+    static RoutePath find(Endpoint destination);
+    void assert_preserved() const;
+};
+struct RouteMetrics {
+    ULONG interface_metric = 0;
+    ULONG route_metric = 0;
+};
+RouteMetrics choose_route_metrics(ULONG max_interface_metric, uint64_t max_default_metric, bool preferred);
+// Only defaults that would beat or tie Wintun's effective metric of one change.
+ULONG preferred_route_metric(ULONG route_metric, ULONG interface_metric);
+MIB_IPFORWARD_ROW2 bypass_route(const RoutePath& original);
+// Build a /32 or /128 exception using the path selected before setup.
+MIB_IPFORWARD_ROW2 proxy_bypass_route(const Outbound& outbound);
+struct RouteApi {
+    decltype(&CreateIpForwardEntry2) create = CreateIpForwardEntry2;
+    decltype(&GetIpForwardEntry2) get = GetIpForwardEntry2;
+    decltype(&SetIpForwardEntry2) set = SetIpForwardEntry2;
+    decltype(&DeleteIpForwardEntry2) remove = DeleteIpForwardEntry2;
+};
+// A single reverse-order journal keeps bypasses alive until defaults are restored.
+// Injected native calls let unit tests verify rollback without changing OS routes.
+class RouteChanges {
+    struct Change {
+        MIB_IPFORWARD_ROW2 original;
+        ULONG replacement_metric;
+        bool created;
+    };
+    RouteApi api_;
+    std::vector<Change> changes_;
+public:
+    explicit RouteChanges(RouteApi api = {}) : api_(api) {}
+    ~RouteChanges();
+    RouteChanges(const RouteChanges&) = delete;
+    RouteChanges& operator=(const RouteChanges&) = delete;
+    bool add(const MIB_IPFORWARD_ROW2& row);
+    void set_metric(const MIB_IPFORWARD_ROW2& original, ULONG metric);
+    // Normalize only our still-applied metric edits for invariant comparisons.
+    ULONG original_metric(const MIB_IPFORWARD_ROW2& row) const;
+    std::vector<std::string> original_defaults(NET_IFINDEX exclude) const;
+};
+class Adapter {
+    WintunLogger logger_;
+    NetworkProfiles profiles_;
+    WINTUN_ADAPTER_HANDLE adapter_ = nullptr;
+    WINTUN_SESSION_HANDLE session_ = nullptr;
+    HANDLE stop_ = nullptr;
+    void configure();
+public:
+    static constexpr uint8_t ipv4_prefix_length = 32;
+    static constexpr uint8_t ipv6_prefix_length = 128;
+    NET_LUID luid{};
+    NET_IFINDEX index = 0;
+    ULONG interface_metric = 0;
+    ULONG default_route_metric = 0;
+    uint32_t address = 0;
+    bool ipv6 = false;
+    bool skip_as_source = true;
+    bool default_route = false;
+    Ipv6Address address6{};
+    std::string name;
+    explicit Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const AdapterOptions& options = {}, HANDLE stop = nullptr);
+    ~Adapter();
+    Adapter(const Adapter&) = delete;
+    Adapter& operator=(const Adapter&) = delete;
+    HANDLE read_event() const { return WintunGetReadWaitEvent(session_); }
+    // The view is valid until release(). Single stack/event-loop thread.
+    std::span<const uint8_t> receive();
+    void release(std::span<const uint8_t> packet);
+    bool send(std::span<const uint8_t> packet);
+    // A successful allocation must be committed immediately, exactly once.
+    // Between these calls only nonthrowing copies into the Wintun ring are safe.
+    std::span<uint8_t> allocate_send(size_t size);
+    void commit_send(std::span<uint8_t> packet);
+    void assert_default(ADDRESS_FAMILY family = AF_INET) const;
+    void track_network_profiles() { profiles_.capture(luid); }
+};
+class Routes {
+    const Adapter& adapter_;
+    const Outbound& outbound_;
+    bool proxy_preserved_ = false;
+    RouteChanges changes_;
+    void prefer_over_existing(ADDRESS_FAMILY family);
+public:
+    Routes(const Adapter& adapter, const Outbound& outbound) : adapter_(adapter), outbound_(outbound) {}
+    ~Routes() = default;
+    Routes(const Routes&) = delete;
+    Routes& operator=(const Routes&) = delete;
+    void add(Cidr destination);
+    void preserve_route(const RoutePath& original);
+    void preserve_proxy_route();
+    void add_default(ADDRESS_FAMILY family = AF_INET);
+    std::vector<std::string> original_defaults() const { return changes_.original_defaults(adapter_.index); }
+};
+// Select the outgoing interface and bind an explicit, non-wildcard source IP.
+void bind_to_adapter(SOCKET socket, NET_IFINDEX index, Endpoint source);
+}

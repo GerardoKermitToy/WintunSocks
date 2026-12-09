@@ -1,0 +1,221 @@
+# wintun-socks
+
+A SOCKS5 bridge for Windows 11. It creates a virtual network adapter and sends
+IPv4 TCP/UDP traffic through your SOCKS5 proxy. Add `--ipv6` to also tunnel IPv6.
+
+Two applications are available, with the same command-line options:
+
+- **`wintun-socks.exe`** — console application with diagnostic output.
+- **`wintun-socksw.exe`** — background application without a console, tray icon
+  or logs. Even errors, `--help` and `--version` produce no text; the Windows
+  administrator prompt still applies.
+
+## Requirements
+
+- A current **Windows 11** release and **administrator privileges**.
+- **Microsoft Visual C++ Redistributable (v14)** matching the EXE's architecture
+  (x64 for the supplied build presets).
+- A reachable **SOCKS5 proxy**. UDP traffic also requires UDP support on the proxy.
+- The official **`wintun.dll`**, matching the application's architecture, placed
+  **beside the EXE**. A missing or incompatible DLL prevents startup, including
+  `--help` and `--version`.
+
+No separate tun2socks, Go or Python installation is needed to run the application.
+
+## Quick start
+
+Open PowerShell **as Administrator** in the directory containing the EXE and
+`wintun.dll`. The examples assume a SOCKS5 proxy at `127.0.0.1:1080`; replace it
+with your proxy address.
+
+To make Wintun the preferred route for ordinary IPv4 traffic:
+
+```powershell
+.\wintun-socks.exe 127.0.0.1:1080 --default-route
+```
+
+To tunnel both IPv4 and IPv6:
+
+```powershell
+.\wintun-socks.exe 127.0.0.1:1080 --default-route --ipv6
+```
+
+**`--default-route` changes routing for the whole computer, not just one
+application.** More-specific routes, such as local subnet and VPN routes, still
+win. This is not a kill switch or a guarantee against DNS or IPv6 leaks.
+
+Press **Ctrl+C** to stop the console version gracefully and remove its temporary
+adapter and routes.
+
+## Choosing a routing mode
+
+| Mode | When to use it |
+| --- | --- |
+| No routing flag | For clients that explicitly bind to the Wintun **IP address**. Existing default routes keep higher priority; selecting only the adapter is not enough. |
+| `--no-skip-as-source` | Allow Windows to select a Wintun source address without an explicit IP bind. Does **not** make Wintun the preferred route. |
+| `--default-route` | Prefer Wintun for ordinary traffic and enable automatic source selection. IPv6 is included only with `--ipv6`. |
+
+Without `--default-route`, ordinary applications normally keep their existing
+route. If that route disappears, Wintun can become a fallback.
+
+To add a route for a selected IPv4 destination instead of preferring Wintun for
+all destinations:
+
+```powershell
+.\wintun-socks.exe 127.0.0.1:1080 --no-skip-as-source --route 203.0.113.10/32
+```
+
+Replace the example destination with your target. `--route` can be repeated and
+also affects system-wide routing. It does not accept a default route or a prefix
+containing the proxy. Without `--no-skip-as-source`, clients still need to bind
+to the Wintun IP explicitly.
+
+## Proxy addresses
+
+Use `HOST:PORT`, `IPv4:PORT` or `[IPv6]:PORT`. The `socks5://` prefix is optional;
+`--proxy` is an alternative to the positional address:
+
+```powershell
+.\wintun-socks.exe --proxy socks5://proxy.example:1080 --default-route
+```
+
+```powershell
+.\wintun-socks.exe "[2001:db8::1]:1080" --default-route
+```
+
+The proxy connection can use IPv4 or IPv6 independently of `--ipv6`, which
+controls the traffic inside the tunnel. Link-local proxy addresses may include
+a numeric interface zone, for example `[fe80::1%12]:1080`.
+
+With `--default-route`, proxy hostname changes take effect after restarting the
+application. Without it, new connections use system name resolution again.
+Restart the application if the outbound network interface changes.
+
+### Authentication
+
+Set the password in an environment variable, then pass its name:
+
+```powershell
+$env:SOCKS_PASSWORD = 'your-password'
+```
+
+```powershell
+.\wintun-socks.exe 127.0.0.1:1080 --default-route --username user --password-env SOCKS_PASSWORD
+```
+
+The password is not passed on the command line or logged. **SOCKS5 does not
+encrypt passwords or traffic**; use a trusted connection to your proxy.
+
+## Bypassing selected addresses
+
+With `--default-route`, use `--bypass-addresses` to keep selected hosts outside
+the tunnel. The proxy itself is bypassed automatically.
+
+```powershell
+.\wintun-socks.exe 127.0.0.1:1080 --default-route --bypass-addresses "192.168.1.10,2001:db8::10"
+```
+
+Replace these examples with hosts reachable before startup. Supply numeric IPv4
+or IPv6 addresses, not hostnames or network prefixes. An IPv6 bypass does not
+require `--ipv6`. A bypass cannot also be an explicit `--route /32` for the same
+IPv4 address.
+
+## Command-line options
+
+| Option | Purpose |
+| --- | --- |
+| `--proxy HOST:PORT` | Specify the proxy instead of using a positional argument. |
+| `--username USER` | SOCKS5 username; use together with `--password-env`. |
+| `--password-env NAME` | Read the password from the named environment variable. |
+| `--ipv6` | Tunnel IPv6 as well as IPv4. The proxy must support IPv6 destinations. |
+| `--default-route` | Prefer Wintun for ordinary traffic. |
+| `--no-skip-as-source` | Allow automatic selection of the Wintun source IP. |
+| `--route IPv4[/prefix]` | Add a temporary IPv4 destination route; repeatable. |
+| `--bypass-addresses IP,...` | Keep listed hosts outside the tunnel; requires `--default-route`. |
+| `--run-seconds N` | Stop gracefully after 1–86400 seconds. |
+| `--self-test` | Check TCP and UDP through the proxy, then exit. |
+| `--test-ip IPv4` | Change the IPv4 self-test server. |
+| `--test-ipv6 IPv6` | Change the IPv6 self-test server; requires `--ipv6`. |
+| `--version` | Show the application version in the console version. |
+| `--help` | Show help in the console version. |
+
+To check the version:
+
+```powershell
+.\wintun-socks.exe --version
+```
+
+You can also see the version of either EXE in **Properties → Details** in
+Windows Explorer.
+
+## Checking the connection
+
+```powershell
+.\wintun-socks.exe 127.0.0.1:1080 --self-test
+```
+
+Add `--ipv6` to check both families. The self-test creates a temporary adapter
+and sends HTTP and DNS requests **through your proxy** to `1.1.1.1` and, with
+IPv6, `2606:4700:4700::1111`. Alternative test servers must support HTTP on port
+80 and DNS on TCP/UDP port 53.
+
+A successful self-test confirms TCP/UDP transfer through the proxy, not that
+all other applications use Wintun or that DNS leaks are prevented.
+
+## Background operation and stopping
+
+For a background run that stops automatically after 30 seconds:
+
+```powershell
+.\wintun-socksw.exe 127.0.0.1:1080 --default-route --run-seconds 30
+```
+
+The console version stops on **Ctrl+C** or **Ctrl+Break**. Both applications
+handle Windows shutdown and logoff. For scripted readiness checks and graceful
+stopping of the background version, see [Application integration](docs/INTEGRATION.md).
+
+**Avoid forced termination** such as `Stop-Process -Force`: cleanup after a
+forced exit, crash or power loss cannot be guaranteed. Normal cleanup removes
+temporary routes and the adapter, restores route priorities changed by the
+application and safely cleans up its own Windows network profiles.
+
+Only one instance may use the same adapter name. Different credentials or IPv6
+settings produce separate names; an existing adapter is never adopted. If
+startup fails, stop the previous instance normally and check the console
+version's error message.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Normal or graceful completion, successful self-test, help or version request. |
+| `1` | Invalid arguments or an application/setup error. |
+| `2` | The network self-test ran but failed. |
+
+The background version has no error output. Run the console version with the
+same arguments to diagnose a problem.
+
+## Limitations and important notes
+
+- This is **not a firewall, kill switch or per-application traffic filter**.
+  It does not block other interfaces, change DNS servers or automatically
+  intercept DNS. With `--default-route`, IPv6 remains outside the tunnel unless
+  you also enable `--ipv6`.
+- SOCKS4 and HTTP proxies are not supported. UDP requires a reachable SOCKS5 UDP
+  relay; UDP-over-TCP and SOCKS5-level UDP fragmentation are not supported.
+- ICMP, multicast and broadcast are not forwarded. **`ping` is not a TCP/UDP
+  connectivity test.** Use `--self-test` instead.
+- The bridge never falls back to a direct target connection when SOCKS fails.
+  Normal system routing resumes when the application stops.
+- Heavy traffic can exhaust available memory or sockets; there are no
+  application-level connection or traffic quotas.
+- **Wintun 0.14.1 has a known issue that can stall UDP replies.** See
+  [the UDP diagnosis](docs/UDP_DIAGNOSIS.md) for details.
+
+## Further documentation
+
+- [Building from source and running tests](docs/BUILDING.md)
+- [Application integration: adapter names, socket binding and control events](docs/INTEGRATION.md)
+- [Performance and local regression testing](docs/PERFORMANCE.md)
+- [Test results and unverified scenarios](docs/TEST_REPORT.md)
+- [Third-party notices and licenses](THIRD_PARTY_NOTICES.md)

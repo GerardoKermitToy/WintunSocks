@@ -1,0 +1,182 @@
+# Building and testing
+
+For installation and everyday use, see the [user guide](../README.md).
+Run the following commands in PowerShell from the repository root.
+
+## Requirements
+
+This is a Windows-only C++20 project using MSVC and the DLL MSVC runtime
+(`/MD`, or `/MDd` in Debug). Linux and MinGW builds are not supported.
+The runtime target is current Windows 11; the CPU target is SSE4.2.
+Use a current MSVC toolset that accepts `/arch:SSE4.2`; configuration checks both
+the C and C++ compilers and rejects toolsets that would ignore the option.
+
+Install:
+
+- Visual Studio 2026 or 2022 with **Desktop development with C++**;
+- a Windows 11 SDK (10.0.22000 or newer);
+- Git and CMake >= 3.25.
+
+The VS2026 preset additionally requires a CMake release supporting the
+Visual Studio 18 generator; CMake 4.4.2 was used for verification.
+
+Initialize the pinned lwIP submodule:
+
+```powershell
+git submodule update --init --recursive
+```
+
+## Release build
+
+Place an official, architecture-matched `wintun.dll` in the repository root
+before configuring if you want the build to copy it beside the applications and
+test executables. The DLL is not needed to build: CMake generates the MSVC import
+library from `api/wintun.def`. It is needed at startup by the applications and
+any tests that link adapter code.
+
+```powershell
+cmake --preset vs2026
+```
+
+```powershell
+cmake --build --preset release --parallel
+```
+
+The x64 applications are written to `build/vs2026/Release/`.
+You can also open the repository folder in Visual Studio, or open the generated
+`build/vs2026/wintun_socks.slnx`/`.sln` solution.
+
+For Visual Studio 2022:
+
+```powershell
+cmake --preset vs2022
+```
+
+```powershell
+cmake --build --preset release-vs2022 --parallel
+```
+
+The output directory is `build/vs2022/Release/`.
+
+## Compiler and linker settings
+
+All compiled targets, including the libraries and tests, use `/arch:SSE4.2`
+and the same DLL runtime to avoid mixing `/MD` and `/MT` objects. Compiler debug
+information uses `/Zi`, including in Release.
+
+Optimized configurations (`Release`, `RelWithDebInfo`, `MinSizeRel`) enable CMake
+interprocedural optimization: `/GL` during C/C++ compilation and `/LTCG` during
+linking. Debug retains ordinary non-LTCG debugging.
+
+Both applications link with `/PDBALTPATH:%_PDB%`, embedding only the PDB filename
+rather than the build machine's absolute path. Visual Studio expands the macro
+through an MSBuild property to avoid CMake escaping the percent signs; other
+generators receive the equivalent PDB filename directly. Optimized application
+links explicitly select full `/LTCG` and also use
+`/DEBUG:FULL /OPT:REF /OPT:ICF /INCREMENTAL:NO`: matching PDBs are written
+beside the EXEs without disabling reference elimination or identical-code folding.
+
+Release deployment requires the matching Microsoft Visual C++ Redistributable
+(v14). Debug uses the development-only debug runtime and is not a redistributable
+application build.
+
+## Ordinary tests
+
+```powershell
+ctest --preset release
+```
+
+To build and test Debug as well:
+
+```powershell
+cmake --build --preset debug --parallel
+```
+
+```powershell
+ctest --preset debug
+```
+
+For the VS2022 Release build:
+
+```powershell
+ctest --test-dir build/vs2022 -C Release --output-on-failure
+```
+
+CTest creates no Wintun adapters and changes no system routes. The `unit`,
+`memory` and `shutdown` suites send no network traffic; `loopback` uses local TCP
+sockets and `localhost` resolution only. `wintun-imports` inspects both EXEs' PE
+import tables, and `app-version` uses Windows PowerShell to inspect their version
+resources without starting either application. `app-build-metadata` verifies
+application PDBs, filename-only CodeView references and DLL runtime imports.
+The resolver tests inject native calls rather than performing real DNS queries.
+
+There is no separate formatter/linter target. C++ targets compile with
+`/W4 /permissive- /utf-8`. Check patch whitespace with:
+
+```powershell
+git diff --check
+```
+
+## Live verification
+
+Live tests require **administrator privileges**, the matching `wintun.dll`
+beside the executable and, for the Python scripts, Python 3. Run live tests
+**serially**, never alongside another test or application using the same proxy
+and adapter alias. They create real adapters and routes.
+
+Prefer the self-contained loopback proxy fixture for local regressions:
+
+```powershell
+python -I -W error::SyntaxWarning .\tests\local_proxy.py --config Release
+```
+
+It reflects documentation-address traffic locally and never contacts remote
+targets. See [PERFORMANCE.md](PERFORMANCE.md) for its options and profiling
+methodology, and [UDP_DIAGNOSIS.md](UDP_DIAGNOSIS.md) for the known upstream
+Wintun UDP issue. To check fixture helpers without adapters or network traffic:
+
+```powershell
+python -I tests/local_proxy_tests.py
+```
+
+Additional live suites:
+
+```powershell
+.\tests\adapter_settings.ps1
+```
+
+```powershell
+python -I -W error::SyntaxWarning .\tests\lifecycle.py
+```
+
+```powershell
+python -I -W error::SyntaxWarning .\tests\routing.py
+```
+
+**The routing suite temporarily changes system-wide default routing.** Its
+controlled override fixture also changes an original interface metric and
+automatic-metric policy, restoring them afterward; the application itself only
+changes necessary default RouteMetrics.
+
+The historical LAN proxy defaults are `192.168.219.144:10826` for IPv4 tests and
+`192.168.219.144:10812` for dual-stack tests. They may not exist on another
+machine. The Python suites accept `--proxy-v4`, `--proxy-v6`, `--configs` and
+`--apps`; `adapter_settings.ps1` accepts `-Proxy`, `-Executable` and `-IPv6`.
+Artifacts are saved under `build/`. Coverage, results and limitations are recorded
+in [TEST_REPORT.md](TEST_REPORT.md).
+
+## Version and generated sources
+
+`project(wintun_socks VERSION ...)` in `CMakeLists.txt` is the version's single
+source of truth. Configuration generates `version.h` from `cmake/version.h.in`
+and a `VERSIONINFO` resource for each application from `src/version.rc.in`.
+The CLI and resource strings use the project version; the numeric Windows
+version has four components, with an omitted fourth component defaulting to
+zero. Debug builds set `VS_FF_DEBUG`. No Git hash or build timestamp is required.
+
+lwIP is pinned by the submodule. `cmake/lwip.cmake` generates private adaptations
+in the build tree without modifying upstream sources. Its exact-match checks
+intentionally reject incompatible upstream revisions. Wintun is directly
+imported, not delay-loaded or resolved through runtime symbol lookup.
+For data-plane and resource-management details, see [PERFORMANCE.md](PERFORMANCE.md)
+and the architecture invariants in [CLAUDE.md](../CLAUDE.md).
