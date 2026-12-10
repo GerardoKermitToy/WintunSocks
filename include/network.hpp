@@ -60,6 +60,20 @@ struct RouteMetrics {
     ULONG route_metric = 0;
 };
 RouteMetrics choose_route_metrics(ULONG max_interface_metric, uint64_t max_default_metric, bool preferred);
+inline constexpr wchar_t adapter_tunnel_type[] = L"Wintun SOCKS5";
+// Read-only priority classification, never evidence of device/route ownership.
+// Ordinary instances are peers, not external defaults to outbid indefinitely.
+bool low_priority_peer(const MIB_IF_ROW2& link, const MIB_IPINTERFACE_ROW& ip);
+struct RouteMetricApi {
+    decltype(&GetIpInterfaceTable) interfaces = GetIpInterfaceTable;
+    decltype(&GetIpForwardTable2) routes = GetIpForwardTable2;
+    decltype(&GetIfEntry2) link = GetIfEntry2;
+    decltype(&GetIpInterfaceEntry) ip = GetIpInterfaceEntry;
+    decltype(&FreeMibTable) free = FreeMibTable;
+};
+// Shared startup/recovery calculation; ignores only our interface and ordinary
+// SOCKS tunnel peers. Other VPNs and preferred-default instances still count.
+RouteMetrics active_route_metrics(bool ipv6, bool preferred, NET_LUID excluded = {}, RouteMetricApi api = {});
 // Only defaults that would beat or tie Wintun's effective metric of one change.
 ULONG preferred_route_metric(ULONG route_metric, ULONG interface_metric);
 MIB_IPFORWARD_ROW2 bypass_route(const RoutePath& original);

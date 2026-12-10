@@ -12,6 +12,57 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
+## Concurrent low-priority instances and idle CPU (2026-12-10)
+
+The supplied console-free process dump showed an interface metric of
+**61,963,000** with a default RouteMetric of **13,000**. The main thread had
+accumulated 21.890 s of kernel CPU and 0.640 s of user CPU in about 71 s.
+The application was repeatedly recalculating low-priority routing: each instance
+included the other instance's tunnel/default in its external maximum, raised its
+own InterfaceMetric, and woke the other instance through native IP Helper
+notifications. There was no SOCKS traffic needed to sustain this loop.
+
+The preserved original Release `wintun-socksw.exe` reproduced the issue with
+`127.0.0.0:1234` and `127.0.0.0:12345`. In a 6.001 s idle measurement the two
+processes consumed 1.969 s and 2.219 s of CPU (**32.8% and 37.0% of one logical
+CPU**). Interface metrics grew from approximately 8.4 million to 25.6 million
+during that interval. Both processes exited normally; the fixture verified
+adapter/event/NetworkList cleanup and unchanged original routing/interface
+metrics. Baseline artifacts: `build/multi-instance-20261210-081305-ba8ea456/`.
+
+Startup and event-driven recovery now share the external-priority calculation.
+Ordinary application tunnels are priority peers, excluded from that calculation
+and from low-priority verification. Classification uses the virtual interface
+type, application tunnel description and manual metric policy, not the proxy
+endpoint or adapter alias, and confers no cleanup/mutation ownership. Other
+VPNs and preferred-default instances still count. No polling, debounce, sleep or
+network-retry mechanism was added to the application.
+
+Injected offline tests cover repeated notifications among three IPv4/dual-stack
+peers (including one with the inflated dump metric), external VPN/default changes,
+no external defaults, ambiguous descriptions, preferred/automatic policies, LUID
+exclusion and native snapshot failure cleanup. The elevated
+`tests/multi_instance.py` fixture measures real idle processes without proxy
+connections and checks that stopping one leaves the other alive, followed by
+normal ownership-sensitive cleanup.
+
+The corrected binaries passed all eight live pairs: console/console-free,
+Release/Debug, and IPv4/IPv4+IPv6. Each six-second sample used only
+**0.031–0.078 s of CPU per process (0.52–1.30% of one logical CPU)**; every enabled
+interface/default metric remained **6000** throughout. The suites passed **112
+IPv4 checks and 120 dual-stack checks**, including independent Stop delivery,
+silent-build output suppression, adapter/event/NetworkList removal, and unchanged
+original routes/interface metrics after each pair. Artifacts:
+`build/multi-instance-20261210-081410-6c809211/` (IPv4) and
+`build/multi-instance-20261210-081538-69456a29/` (dual-stack).
+
+Both configurations rebuilt without compiler warnings; all **8/8 CTest suites**
+passed in each final run (Release 5.06 s, Debug 6.12 s). `git diff --check` passed.
+These live measurements verify idle coexistence and cleanup, not proxy-server
+health, throughput, preferred-default takeover or a new network-failover matrix.
+No driver rebuild, signing/trust-store change or third-party device mutation was
+part of this fix.
+
 ## Foreign Wintun device preservation and signed 0.14.2 build (2026-12-10)
 
 The Wintun API fix removes automatic legacy/orphan device sweeps and automatic

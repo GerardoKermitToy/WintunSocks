@@ -165,7 +165,15 @@ current path on equal-cost ties. Newly created host exceptions precede removal o
 obsolete owned ones. Pre-existing or externally modified host routes are never
 adopted or deleted. New conflicting physical defaults receive the same journaled
 RouteMetric override as during startup. Low-priority mode can increase only its
-own Wintun InterfaceMetric to remain below new active defaults.
+own Wintun InterfaceMetric to remain below new active external defaults. Ordinary
+low-priority instances are peers: startup, recovery and priority verification
+exclude each other's interfaces/defaults from that baseline. Otherwise each
+instance would repeatedly raise its metric in response to the other's native
+notification. Classification requires a virtual interface, the application tunnel
+description (`Wintun SOCKS5 Tunnel`, optionally followed by ` #<digits>`) and a
+manual interface metric of at least 5000; it is not evidence of ownership and
+never permits changing or removing a peer's resources. Other VPNs and
+preferred-default instances remain part of the external priority baseline.
 
 The adapter, addresses, instance mutex and readiness/stop event handles stay
 stable. A changed interface, source, next hop or interface identity retires old
@@ -204,8 +212,8 @@ the owned default RouteMetrics and other interfaces remain unchanged:
 
 ```text
 M = max(5000,
-        highest active enabled-family interface metric + 1000,
-        highest active enabled-family default-route effective metric + 1000)
+        highest active enabled-family external interface metric + 1000,
+        highest active enabled-family external default-route effective metric + 1000)
 
 Wintun InterfaceMetric = M
 Wintun default RouteMetric = M

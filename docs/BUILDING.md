@@ -193,6 +193,27 @@ machine. The Python suites accept `--proxy-v4`, `--proxy-v6`, `--configs` and
 Artifacts are saved under `build/`. Coverage, results and limitations are recorded
 in [TEST_REPORT.md](TEST_REPORT.md).
 
+The multi-instance idle regression needs no reachable proxy. It starts two
+ordinary low-priority instances with distinct loopback-only endpoints, measures
+process CPU and interface/default metric stability, stops one without disrupting
+the other, and checks route/interface/NetworkList cleanup. Run it elevated and
+serially with other live suites (only its own two instances run concurrently):
+
+```powershell
+python -I -W error::SyntaxWarning .\tests\multi_instance.py
+```
+
+```powershell
+python -I -W error::SyntaxWarning .\tests\multi_instance.py --ipv6
+```
+
+By default it covers both EXEs in Release/Debug using `127.0.0.0:1234` and
+`127.0.0.0:12345`; `--configs`, `--apps`, `--proxies` and `--seconds` select the
+fixture. It never enables `--default-route` or sends application test traffic.
+`--executable FILE --observe` records a preserved baseline without asserting
+stable metrics/idle CPU; cleanup checks still apply. Artifacts are saved under
+`build/multi-instance-*`.
+
 ## Version and generated sources
 
 `project(wintun_socks VERSION ...)` in `CMakeLists.txt` is the version's single

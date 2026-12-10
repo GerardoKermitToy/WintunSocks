@@ -1,6 +1,8 @@
 #include "network.hpp"
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
+#include <cwchar>
 #include <functional>
 
 namespace {
@@ -76,8 +78,163 @@ struct FakeRoutes {
     }
     ws::RouteApi api() const { return {create, get, set, remove}; }
 };
+struct FakeMetrics {
+    struct Interface { MIB_IF_ROW2 link; MIB_IPINTERFACE_ROW ip; };
+    static inline FakeMetrics* active = nullptr;
+    std::vector<Interface> interfaces;
+    std::vector<MIB_IPFORWARD_ROW2> routes;
+    unsigned frees = 0, reads = 0;
+    bool fail_ip = false, fail_routes = false;
+    FakeMetrics() { active = this; }
+    ~FakeMetrics() { active = nullptr; }
+    void add(NET_IFINDEX index, ADDRESS_FAMILY family, ULONG metric, std::wstring_view description = L"Ethernet", ULONG type = IF_TYPE_ETHERNET_CSMACD) {
+        Interface item{};
+        item.link.InterfaceLuid.Value = item.ip.InterfaceLuid.Value = index;
+        item.link.InterfaceIndex = item.ip.InterfaceIndex = index;
+        item.link.Type = type; item.link.OperStatus = IfOperStatusUp;
+        std::copy(description.begin(), description.end(), item.link.Description);
+        item.ip.Family = family; item.ip.Metric = metric;
+        interfaces.push_back(item);
+    }
+    void metric(NET_IFINDEX index, ULONG value) {
+        for (auto& item : interfaces) if (item.ip.InterfaceIndex == index) item.ip.Metric = value;
+    }
+    template<class Table, class Row> static Table* table(const std::vector<Row>& rows) {
+        auto* result = static_cast<Table*>(std::calloc(1, sizeof(Table) + rows.size() * sizeof(Row)));
+        if (!result) throw std::bad_alloc();
+        result->NumEntries = static_cast<ULONG>(rows.size());
+        std::copy(rows.begin(), rows.end(), result->Table);
+        return result;
+    }
+    static NETIO_STATUS WINAPI get_interfaces(ADDRESS_FAMILY family, MIB_IPINTERFACE_TABLE** result) {
+        ++active->reads;
+        std::vector<MIB_IPINTERFACE_ROW> rows;
+        for (const auto& item : active->interfaces)
+            if (family == AF_UNSPEC || family == item.ip.Family) rows.push_back(item.ip);
+        *result = table<MIB_IPINTERFACE_TABLE>(rows);
+        return NO_ERROR;
+    }
+    static NETIO_STATUS WINAPI get_routes(ADDRESS_FAMILY family, MIB_IPFORWARD_TABLE2** result) {
+        ++active->reads;
+        if (active->fail_routes) return ERROR_ACCESS_DENIED;
+        std::vector<MIB_IPFORWARD_ROW2> rows;
+        for (const auto& row : active->routes)
+            if (family == AF_UNSPEC || family == row.DestinationPrefix.Prefix.si_family) rows.push_back(row);
+        *result = table<MIB_IPFORWARD_TABLE2>(rows);
+        return NO_ERROR;
+    }
+    static NETIO_STATUS WINAPI get_link(MIB_IF_ROW2* row) {
+        ++active->reads;
+        for (const auto& item : active->interfaces)
+            if (item.link.InterfaceLuid.Value == row->InterfaceLuid.Value) { *row = item.link; return NO_ERROR; }
+        return ERROR_NOT_FOUND;
+    }
+    static NETIO_STATUS WINAPI get_ip(MIB_IPINTERFACE_ROW* row) {
+        ++active->reads;
+        if (active->fail_ip) return ERROR_ACCESS_DENIED;
+        for (const auto& item : active->interfaces)
+            if (item.ip.InterfaceLuid.Value == row->InterfaceLuid.Value && item.ip.Family == row->Family) { *row = item.ip; return NO_ERROR; }
+        return ERROR_NOT_FOUND;
+    }
+    static void WINAPI free_table(void* table) { ++active->frees; std::free(table); }
+    ws::RouteMetricApi api() const { return {get_interfaces, get_routes, get_link, get_ip, free_table}; }
+};
+void test_peer_metrics(const std::function<void(bool, const char*)>& check) {
+    for (const bool ipv6 : {false, true}) {
+        FakeMetrics fake;
+        fake.add(7, AF_INET, 25);
+        fake.routes.push_back(route(false, 7, 25));
+        for (NET_IFINDEX index : {90ul, 91ul, 92ul}) {
+            const auto description = index == 90 ? L"Wintun SOCKS5 Tunnel" : L"Wintun SOCKS5 Tunnel #2";
+            fake.add(index, AF_INET, 5000, description, IF_TYPE_PROP_VIRTUAL);
+            fake.routes.push_back(route(false, index, 5000));
+            if (ipv6) {
+                fake.add(index, AF_INET6, 5000, description, IF_TYPE_PROP_VIRTUAL);
+                fake.routes.push_back(route(true, index, 5000));
+            }
+        }
+        auto metrics = ws::active_route_metrics(ipv6, false, {}, fake.api());
+        check(metrics.interface_metric == 5000 && metrics.route_metric == 5000,
+            "startup ignores existing low-priority peers in both interface and default-route tables");
+        // A network notification is delivered to every instance. Simulate their
+        // successive refreshes, including a peer already inflated by old code.
+        fake.metric(92, 61963000);
+        unsigned writes = 0;
+        for (unsigned notification = 0; notification < 32; ++notification) {
+            for (NET_IFINDEX index : {90ul, 91ul}) {
+                NET_LUID own{}; own.Value = index;
+                metrics = ws::active_route_metrics(ipv6, false, own, fake.api());
+                auto& current = *std::find_if(fake.interfaces.begin(), fake.interfaces.end(),
+                    [&](const auto& item) { return item.ip.InterfaceIndex == index; });
+                if (metrics.interface_metric > current.ip.Metric) { fake.metric(index, metrics.interface_metric); ++writes; }
+            }
+        }
+        check(writes == 0 && metrics.interface_metric == 5000,
+            "repeated cross-instance notifications settle without metric writes, even alongside an inflated peer");
+        fake.add(8, AF_INET, 7000, L"Other VPN Tunnel", IF_TYPE_PROP_VIRTUAL);
+        fake.routes.push_back(route(false, 8, 13000));
+        if (ipv6) {
+            fake.add(8, AF_INET6, 9000, L"Other VPN Tunnel", IF_TYPE_PROP_VIRTUAL);
+            fake.routes.push_back(route(true, 8, 31000));
+        }
+        const ULONG expected = ipv6 ? 41000 : 21000;
+        for (NET_IFINDEX index : {90ul, 91ul}) {
+            NET_LUID own{}; own.Value = index;
+            metrics = ws::active_route_metrics(ipv6, false, own, fake.api());
+            check(metrics.interface_metric == expected, "new high-metric external VPN defaults still raise each ordinary tunnel's priority baseline");
+            fake.metric(index, metrics.interface_metric);
+        }
+        check(ws::active_route_metrics(ipv6, false, {}, fake.api()).interface_metric == expected,
+            "peer updates after a genuine external change do not start another metric escalation");
+        fake.routes.clear();
+        std::erase_if(fake.interfaces, [](const auto& item) { return item.ip.InterfaceIndex < 90; });
+        check(ws::active_route_metrics(ipv6, false, {}, fake.api()).interface_metric == 5000,
+            "peer-only LAN with no external defaults still uses the ordinary metric floor");
+    }
+    {
+        FakeMetrics fake;
+        fake.add(90, AF_INET, 5000, L"Wintun SOCKS5 Tunnel", IF_TYPE_PROP_VIRTUAL);
+        auto link = fake.interfaces[0].link;
+        auto ip = fake.interfaces[0].ip;
+        check(ws::low_priority_peer(link, ip), "manual low-priority SOCKS tunnel is a priority peer");
+        ip.Metric = 1;
+        check(!ws::low_priority_peer(link, ip), "preferred-default SOCKS tunnel is not ignored as a low-priority peer");
+        ip.Metric = 5000; ip.UseAutomaticMetric = TRUE;
+        check(!ws::low_priority_peer(link, ip), "automatic interface metrics are not recognized as application low-priority policy");
+        ip.UseAutomaticMetric = FALSE; link.Type = IF_TYPE_ETHERNET_CSMACD;
+        check(!ws::low_priority_peer(link, ip), "a matching description on a non-Wintun interface does not suppress its metrics");
+        link.Type = IF_TYPE_PROP_VIRTUAL;
+        for (const auto* description : {L"Wintun Userspace Tunnel", L"WireGuard Tunnel", L"Wintun SOCKS5 Tunnel other", L"Wintun SOCKS5 Tunnel #", L"Wintun SOCKS5 Tunnel #2x"}) {
+            std::fill(std::begin(link.Description), std::end(link.Description), L'\0');
+            std::copy_n(description, std::wcslen(description), link.Description);
+            check(!ws::low_priority_peer(link, ip), "foreign and ambiguous descriptions are not treated as application peers");
+        }
+        const auto reads = fake.reads;
+        const auto metrics = ws::active_route_metrics(true, true, {}, fake.api());
+        check(metrics.interface_metric == 1 && metrics.route_metric == 0 && fake.reads == reads,
+            "preferred-default policy remains effective metric one and does not use the low-priority baseline");
+    }
+    {
+        FakeMetrics fake;
+        fake.add(7, AF_INET, 25); fake.routes.push_back(route(false, 7, 25));
+        fake.add(90, AF_INET, 61963000); fake.routes.push_back(route(false, 90, 13000));
+        NET_LUID own{}; own.Value = 90;
+        check(ws::active_route_metrics(false, false, own, fake.api()).interface_metric == 5000,
+            "the current interface is excluded by LUID even if its description changed externally");
+        fake.fail_routes = true;
+        const auto before = fake.frees;
+        bool failed = false;
+        try { (void)ws::active_route_metrics(false, false, own, fake.api()); } catch (const std::exception&) { failed = true; }
+        check(failed && fake.frees == before + 1, "route-table failure frees the interface snapshot without any native writes");
+        fake.fail_routes = false; fake.fail_ip = true;
+        failed = false;
+        try { (void)ws::active_route_metrics(false, false, own, fake.api()); } catch (const std::exception&) { failed = true; }
+        check(failed && fake.frees == before + 3, "racing IP-interface lookup failure frees both snapshots and leaves native metrics unchanged");
+    }
+}
 }
 void test_routes(const std::function<void(bool, const char*)>& check) {
+    test_peer_metrics(check);
     const auto throws = [&](const std::function<void()>& action, const char* message) {
         bool failed = false;
         try { action(); } catch (const std::exception&) { failed = true; }

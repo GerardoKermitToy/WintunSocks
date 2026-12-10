@@ -127,36 +127,9 @@ Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const Adapte
     : stop_(stop), ipv6(options.ipv6), skip_as_source(options.skip_as_source && !options.default_route),
       default_route(options.default_route), name(adapter_name(proxy, options.ipv6)) {
     check_stop(stop_);
-    // Snapshot active metrics before creating or configuring the new interface.
-    ULONG max_interface_metric = 0;
-    uint64_t max_default_metric = 0;
-    MIB_IPINTERFACE_TABLE* raw_interfaces = nullptr;
-    DWORD metric_error = GetIpInterfaceTable(ipv6 ? AF_UNSPEC : AF_INET, &raw_interfaces);
-    if (metric_error) fail("GetIpInterfaceTable", metric_error);
-    std::unique_ptr<MIB_IPINTERFACE_TABLE, decltype(&FreeMibTable)> interfaces(raw_interfaces, FreeMibTable);
-    for (ULONG i = 0; i < raw_interfaces->NumEntries; ++i) {
-        const auto& row = raw_interfaces->Table[i];
-        MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
-        if (GetIfEntry2(&link) == NO_ERROR && link.OperStatus == IfOperStatusUp)
-            max_interface_metric = std::max(max_interface_metric, row.Metric);
-    }
-    MIB_IPFORWARD_TABLE2* raw_routes = nullptr;
-    metric_error = GetIpForwardTable2(ipv6 ? AF_UNSPEC : AF_INET, &raw_routes);
-    if (metric_error) fail("GetIpForwardTable2(metrics)", metric_error);
-    std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> existing_routes(raw_routes, FreeMibTable);
-    for (ULONG i = 0; i < raw_routes->NumEntries; ++i) {
-        const auto& row = raw_routes->Table[i];
-        if (row.DestinationPrefix.PrefixLength) continue;
-        MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
-        if (GetIfEntry2(&link) != NO_ERROR || link.OperStatus != IfOperStatusUp) continue;
-        MIB_IPINTERFACE_ROW ip; InitializeIpInterfaceEntry(&ip);
-        ip.Family = row.DestinationPrefix.Prefix.si_family; ip.InterfaceLuid = row.InterfaceLuid;
-        const auto e = GetIpInterfaceEntry(&ip);
-        if (e) fail("GetIpInterfaceEntry(metrics)", e);
-        const auto effective = uint64_t(row.Metric) + ip.Metric;
-        max_default_metric = std::max(max_default_metric, effective);
-    }
-    const auto metrics = choose_route_metrics(max_interface_metric, max_default_metric, default_route);
+    // Snapshot external metrics before creating or configuring the new
+    // interface. Ordinary SOCKS tunnel peers must not inflate each other.
+    const auto metrics = active_route_metrics(ipv6, default_route);
     interface_metric = metrics.interface_metric;
     default_route_metric = metrics.route_metric;
     auto occupied = active_subnets();
@@ -182,7 +155,7 @@ Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const Adapte
         throw std::runtime_error("Interface already exists; refusing to modify it: " + name);
     try {
         check_stop(stop_);
-        adapter_ = WintunCreateAdapter(widen(name).c_str(), L"Wintun SOCKS5", nullptr);
+        adapter_ = WintunCreateAdapter(widen(name).c_str(), adapter_tunnel_type, nullptr);
         if (!adapter_) fail("WintunCreateAdapter (administrator required)");
         WintunGetAdapterLUID(adapter_, &luid);
         DWORD e = ConvertInterfaceLuidToIndex(&luid, &index);
@@ -309,11 +282,12 @@ void Adapter::assert_default(ADDRESS_FAMILY family) const {
             MIB_IPINTERFACE_ROW ip; InitializeIpInterfaceEntry(&ip); ip.Family = row.DestinationPrefix.Prefix.si_family; ip.InterfaceLuid = row.InterfaceLuid;
             e = GetIpInterfaceEntry(&ip);
             if (e) fail("GetIpInterfaceEntry(priority check)", e);
+            if (!default_route && low_priority_peer(link, ip)) continue;
             const auto other = uint64_t(row.Metric) + ip.Metric;
             if (default_route ? other <= effective : other >= effective)
                 throw std::runtime_error(default_route ?
                     "Wintun must have higher priority than every active existing default route" :
-                    "Wintun must have lower priority than every active existing default route");
+                    "Wintun must have lower priority than every active external default route");
         }
     }
     if (!found) throw std::runtime_error("Wintun default route is missing");

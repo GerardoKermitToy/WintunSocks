@@ -69,6 +69,52 @@ RouteMetrics choose_route_metrics(ULONG max_interface_metric, uint64_t max_defau
     const auto metric = static_cast<ULONG>(std::max({uint64_t(5000), uint64_t(max_interface_metric) + 1000, max_default_metric + 1000}));
     return {metric, metric};
 }
+bool low_priority_peer(const MIB_IF_ROW2& link, const MIB_IPINTERFACE_ROW& ip) {
+    if (link.Type != IF_TYPE_PROP_VIRTUAL || ip.UseAutomaticMetric || ip.Metric < 5000) return false;
+    // Wintun appends " Tunnel" to the type supplied to WintunCreateAdapter.
+    // Windows may append a numbered suffix to make descriptions unique.
+    constexpr std::wstring_view description = L"Wintun SOCKS5 Tunnel";
+    std::wstring_view name(link.Description, std::find(std::begin(link.Description), std::end(link.Description), L'\0') - std::begin(link.Description));
+    if (!name.starts_with(description)) return false;
+    name.remove_prefix(description.size());
+    if (name.empty()) return true;
+    if (!name.starts_with(L" #")) return false;
+    name.remove_prefix(2);
+    return !name.empty() && std::all_of(name.begin(), name.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+}
+RouteMetrics active_route_metrics(bool ipv6, bool preferred, NET_LUID excluded, RouteMetricApi api) {
+    if (preferred) return choose_route_metrics(0, 0, true);
+    ULONG max_interface = 0;
+    uint64_t max_default = 0;
+    const auto family = static_cast<ADDRESS_FAMILY>(ipv6 ? AF_UNSPEC : AF_INET);
+    MIB_IPINTERFACE_TABLE* raw_interfaces = nullptr;
+    auto error = api.interfaces(family, &raw_interfaces);
+    if (error) fail("GetIpInterfaceTable(metrics)", error);
+    std::unique_ptr<MIB_IPINTERFACE_TABLE, decltype(api.free)> interfaces(raw_interfaces, api.free);
+    for (ULONG i = 0; i < raw_interfaces->NumEntries; ++i) {
+        const auto& row = raw_interfaces->Table[i];
+        if (row.InterfaceLuid.Value == excluded.Value) continue;
+        MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
+        if (api.link(&link) == NO_ERROR && link.OperStatus == IfOperStatusUp && !low_priority_peer(link, row))
+            max_interface = std::max(max_interface, row.Metric);
+    }
+    MIB_IPFORWARD_TABLE2* raw_routes = nullptr;
+    error = api.routes(family, &raw_routes);
+    if (error) fail("GetIpForwardTable2(metrics)", error);
+    std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(api.free)> routes(raw_routes, api.free);
+    for (ULONG i = 0; i < raw_routes->NumEntries; ++i) {
+        const auto& row = raw_routes->Table[i];
+        if (row.DestinationPrefix.PrefixLength || row.InterfaceLuid.Value == excluded.Value) continue;
+        MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
+        if (api.link(&link) != NO_ERROR || link.OperStatus != IfOperStatusUp) continue;
+        MIB_IPINTERFACE_ROW ip; InitializeIpInterfaceEntry(&ip);
+        ip.Family = row.DestinationPrefix.Prefix.si_family; ip.InterfaceLuid = row.InterfaceLuid;
+        error = api.ip(&ip);
+        if (error) fail("GetIpInterfaceEntry(metrics)", error);
+        if (!low_priority_peer(link, ip)) max_default = std::max(max_default, uint64_t(row.Metric) + ip.Metric);
+    }
+    return choose_route_metrics(max_interface, max_default, false);
+}
 ULONG preferred_route_metric(ULONG route_metric, ULONG interface_metric) {
     return uint64_t(route_metric) + interface_metric <= 1 ? 2 - interface_metric : route_metric;
 }
@@ -342,35 +388,9 @@ void Routes::refresh_priority() {
         prefer_over_existing(AF_INET);
         if (adapter_.ipv6) prefer_over_existing(AF_INET6);
     } else {
-        ULONG max_interface = 0;
-        uint64_t max_default = 0;
-        MIB_IPINTERFACE_TABLE* raw_interfaces = nullptr;
-        auto error = GetIpInterfaceTable(adapter_.ipv6 ? AF_UNSPEC : AF_INET, &raw_interfaces);
-        if (error) fail("GetIpInterfaceTable(network priority)", error);
-        std::unique_ptr<MIB_IPINTERFACE_TABLE, decltype(&FreeMibTable)> interfaces(raw_interfaces, FreeMibTable);
-        for (ULONG i = 0; i < raw_interfaces->NumEntries; ++i) {
-            const auto& row = raw_interfaces->Table[i];
-            if (row.InterfaceLuid.Value == adapter_.luid.Value) continue;
-            MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
-            if (GetIfEntry2(&link) == NO_ERROR && link.OperStatus == IfOperStatusUp)
-                max_interface = std::max(max_interface, row.Metric);
-        }
-        MIB_IPFORWARD_TABLE2* raw_routes = nullptr;
-        error = GetIpForwardTable2(adapter_.ipv6 ? AF_UNSPEC : AF_INET, &raw_routes);
-        if (error) fail("GetIpForwardTable2(network priority)", error);
-        std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> routes(raw_routes, FreeMibTable);
-        for (ULONG i = 0; i < raw_routes->NumEntries; ++i) {
-            const auto& row = raw_routes->Table[i];
-            if (row.DestinationPrefix.PrefixLength || row.InterfaceLuid.Value == adapter_.luid.Value) continue;
-            MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
-            if (GetIfEntry2(&link) != NO_ERROR || link.OperStatus != IfOperStatusUp) continue;
-            MIB_IPINTERFACE_ROW ip; InitializeIpInterfaceEntry(&ip);
-            ip.Family = row.DestinationPrefix.Prefix.si_family; ip.InterfaceLuid = row.InterfaceLuid;
-            if (GetIpInterfaceEntry(&ip) == NO_ERROR) max_default = std::max(max_default, uint64_t(row.Metric) + ip.Metric);
-        }
-        // Only our interface metric grows. Existing interface/route metrics
-        // remain untouched, and our journaled default RouteMetrics stay valid.
-        adapter_.raise_interface_metric(choose_route_metrics(max_interface, max_default, false).interface_metric);
+        // Only our interface metric grows. Peer low-priority tunnels share the
+        // external baseline instead of triggering an endless metric arms race.
+        adapter_.raise_interface_metric(active_route_metrics(adapter_.ipv6, false, adapter_.luid).interface_metric);
     }
     adapter_.assert_default();
     if (adapter_.ipv6) adapter_.assert_default(AF_INET6);
