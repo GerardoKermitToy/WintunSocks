@@ -19,7 +19,10 @@ Two applications are available, with the same command-line options:
 - An architecture-matched **`wintun.dll`**, placed **beside the EXE**. Use the
   [patched DLL](docs/WINTUN_OWNERSHIP.md) to prevent Wintun's automatic cleanup
   from deleting other clients' devices. The application uses the standard
-  Wintun API; it does not detect whether the DLL contains this fix.
+  Wintun API; it does not detect whether the DLL contains this fix. Before use,
+  the patched DLL updates older drivers, including on disabled adapters, without
+  deleting existing tunnels. A driver update can interrupt active VPN sessions
+  or require a Windows restart.
 
 No separate tun2socks, Go or Python installation is needed to run the application.
 

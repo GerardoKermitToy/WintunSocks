@@ -25,16 +25,46 @@ The investigated local API was 0.14.2; the comparison AmneziaWG checkout used
 embedded driver can enter the upgrade path where the older DLL does not; this
 can explain a behavioral difference without making global cleanup safe in general.
 
-## Ownership fix
+## Ownership fix and driver updates
 
 [The source patch](../patches/wintun-ownership.patch) removes the global legacy
-and orphan cleanup code, its background jobs and all automatic calls. It also
-removes the disable/re-enable journal and driver-package replacement from
-`DriverInstall`. An installed compatible driver, even an older one, is reused.
-Only when no compatible package exists may the original first-install staging
-path run. Enumeration failures are errors, not evidence that a driver is absent.
-If the existing driver's session protocol is incompatible, startup fails; it
-must not upgrade a shared driver as an implicit recovery action.
+and orphan cleanup code, its background jobs and all automatic calls. Driver
+updates no longer remove devices, disable all adapters or force-delete old INF
+packages. Existing devices keep their identities and settings; updating their
+shared driver can still interrupt active sessions or require a system restart.
+
+Before `WintunCreateAdapter` or `WintunOpenAdapter` uses an adapter, the DLL:
+
+1. Enumerates compatible packages. Numeric version is authoritative; the INF
+   date only breaks ties. An older version with a newer date cannot block 0.14.2.
+2. Stages the embedded signed package when no package at least as new exists.
+   Equal/newer installed packages are reused, never downgraded or reinstalled
+   solely because the date or binary hash differs.
+3. Enumerates present network devices and matches the exact `Wintun` hardware ID
+   in their MULTI_SZ hardware-ID property, including legacy `ROOT\\NET` devices.
+   Display names and problem status never authorize device removal.
+4. Upgrades older Wintun devices **in place**, including disabled devices, using
+   `DiInstallDevice` with the explicitly selected newest compatible version.
+   This avoids an older differently signed INF winning automatic driver ranking.
+   Devices already at the embedded version or newer are not reinstalled. If PnP
+   enables a previously disabled device, the DLL restores its disabled state
+   using a targeted `DICS_DISABLE`, including after a partial update failure;
+   failure to restore the state is reported as an error. Enabled devices are
+   never disabled to unload the shared driver. Old packages are retained rather
+   than uninstalled from other clients.
+5. Checks the selected adapter's actual driver version before returning its
+   handle. A newly created device that Windows initially binds to an older
+   package is also upgraded before use. Installation/enumeration/metadata errors
+   fail closed, without falling back to the old driver or a deletion sweep.
+
+If PnP reports `NeedReboot`, `DI_NEEDREBOOT` or `DI_NEEDRESTART`, setup fails with
+`ERROR_SUCCESS_REBOOT_REQUIRED` (3010). The DLL neither restarts Windows nor
+silently starts using an old driver. Its unchanged API has no separate reboot
+result, so callers inspect `GetLastError()` after create/open returns `NULL`.
+A partially completed update keeps the successfully staged package/devices;
+there is no destructive rollback. The new installation API requires a native
+process; an unsupported WOW64 installation fails instead of removing devices.
+Merely loading the DLL, querying metadata or closing a handle performs no update.
 
 `WintunCreateAdapter` marks its private descriptor as owning the newly created
 device. `WintunCloseAdapter` removes only that owned instance. Descriptors from
@@ -92,7 +122,11 @@ The public DLL exports, signatures and calling conventions remain unchanged.
 
 The certificate password is accepted as a `SecureString`, not stored in source
 or build logs. Supply your own PFX, additional CA certificate and WDK Inf2Cat
-paths. For example:
+paths. The catalog tool and its native dependencies must have matching
+architectures. On the current host, the SDK's x86-folder Inf2Cat is an x64 .NET
+binary paired with an x86 Wintrust library and fails with `0x8007000B`; use the
+separately prepared x64 catalog-tool directory, not a modified SDK/system DLL.
+The installed WDK and Windows files must remain unchanged. For example:
 
 ```powershell
 .\tools\build_signed_wintun.ps1 `
@@ -132,8 +166,9 @@ ctest --preset release
 
 `wintun-policy` compiles the actual patched `main.c`, `adapter.c` and `driver.c`
 with injected native calls. It checks inert DLL attach, null/created/opened
-adapter closure, installed older/multiple driver reuse, error handling and
-first-install staging without real PnP or driver changes. It does not load
+adapter closure, older-driver updates, equal/newer reuse, mixed/disabled/unrelated
+hardware, exact MULTI_SZ matching, pending reboot, error handling and first-install
+staging without real PnP or driver changes. It does not load
 `wintun.dll`. `wintun-imports` verifies the standard API imports and rejects
 nonstandard, open-adapter and global-uninstall imports using PE metadata only.
 The API build helper verifies the DLL's exported function set against the

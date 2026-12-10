@@ -35,6 +35,12 @@ source patch, API-only build and unchanged embedded driver package. The
 application keeps the standard Wintun ABI, without additional exports or runtime
 capability checks. Upstream DLLs remain API-compatible but retain their global
 cleanup behavior: use the patched DLL to avoid deleting other clients' devices.
+Before create/open, the patched DLL stages its embedded driver if the installed
+version is older and updates existing Wintun devices in place, including disabled
+ones, restoring their disabled state afterward; equal/newer versions are reused.
+It does not delete foreign devices. PnP updates can interrupt
+active sessions; a required restart is returned as error 3010 rather than using
+the old driver or automatically restarting Windows.
 The DLL is not needed to build: CMake generates the MSVC import library from
 `api/wintun.def`. It is needed at startup by applications and tests linking
 adapter code.

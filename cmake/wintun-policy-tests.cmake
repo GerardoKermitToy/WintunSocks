@@ -7,8 +7,8 @@ if(WINTUN_SOURCE_DIR)
       message(FATAL_ERROR "WINTUN_SOURCE_DIR is missing api/${source}")
     endif()
   endforeach()
-  # A fixture version newer than the fake installed package catches a return
-  # of the old 'upgrade by disabling/uninstalling everybody' branch.
+  # A fixture version newer than the fake installed package exercises the
+  # in-place update without global device removal or shared-INF uninstall.
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/wintun-policy/wintun-inf.h"
     "#define WINTUN_INF_FILETIME { 0, 2 }\n#define WINTUN_INF_VERSION 0x0000000e00020000ULL\n")
   add_executable(wintun-policy-tests tests/wintun_policy_tests.c

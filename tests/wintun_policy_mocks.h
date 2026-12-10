@@ -7,6 +7,8 @@
 #include <cfgmgr32.h>
 #include <swdevice.h>
 #include <devquery.h>
+#include <newdev.h>
+#include <devpkey.h>
 #include "adapter.h"
 #include "driver.h"
 #include "main.h"
@@ -20,6 +22,13 @@ BOOL WINAPI TestCreateDeviceInfo(HDEVINFO, PCWSTR, const GUID *, PCWSTR, HWND, D
 BOOL WINAPI TestSetDeviceRegistryProperty(HDEVINFO, PSP_DEVINFO_DATA, DWORD, const BYTE *, DWORD);
 BOOL WINAPI TestBuildDriverInfoList(HDEVINFO, PSP_DEVINFO_DATA, DWORD);
 BOOL WINAPI TestEnumDriverInfo(HDEVINFO, PSP_DEVINFO_DATA, DWORD, DWORD, PSP_DRVINFO_DATA_W);
+BOOL WINAPI TestEnumDeviceInfo(HDEVINFO, DWORD, PSP_DEVINFO_DATA);
+BOOL WINAPI TestGetDeviceRegistryProperty(HDEVINFO, PSP_DEVINFO_DATA, DWORD, PDWORD, PBYTE, DWORD, PDWORD);
+BOOL WINAPI TestGetDeviceProperty(HDEVINFO, PSP_DEVINFO_DATA, const DEVPROPKEY *, DEVPROPTYPE *, PBYTE, DWORD, PDWORD, DWORD);
+BOOL WINAPI TestGetDeviceInstallParams(HDEVINFO, PSP_DEVINFO_DATA, PSP_DEVINSTALL_PARAMS_W);
+BOOL WINAPI TestSetDeviceInstallParams(HDEVINFO, PSP_DEVINFO_DATA, PSP_DEVINSTALL_PARAMS_W);
+CONFIGRET WINAPI TestGetDevNodeStatus(PULONG, PULONG, DEVINST, ULONG);
+BOOL WINAPI TestInstallDevice(HWND, HDEVINFO, PSP_DEVINFO_DATA, PSP_DRVINFO_DATA_W, DWORD, PBOOL);
 BOOL WINAPI TestDestroyDriverInfoList(HDEVINFO, PSP_DEVINFO_DATA, DWORD);
 BOOL WINAPI TestDestroyDeviceInfoList(HDEVINFO);
 BOOL WINAPI TestSetClassInstallParams(HDEVINFO, PSP_DEVINFO_DATA, PSP_CLASSINSTALL_HEADER, DWORD);
@@ -40,6 +49,13 @@ DWORD WINAPI TestSetConnectionName(const GUID *, LPCWSTR);
 #define SetupDiSetDeviceRegistryPropertyW TestSetDeviceRegistryProperty
 #define SetupDiBuildDriverInfoList TestBuildDriverInfoList
 #define SetupDiEnumDriverInfoW TestEnumDriverInfo
+#define SetupDiEnumDeviceInfo TestEnumDeviceInfo
+#define SetupDiGetDeviceRegistryPropertyW TestGetDeviceRegistryProperty
+#define SetupDiGetDevicePropertyW TestGetDeviceProperty
+#define SetupDiGetDeviceInstallParamsW TestGetDeviceInstallParams
+#define SetupDiSetDeviceInstallParamsW TestSetDeviceInstallParams
+#define CM_Get_DevNode_Status TestGetDevNodeStatus
+#define DiInstallDevice TestInstallDevice
 #define SetupDiDestroyDriverInfoList TestDestroyDriverInfoList
 #define SetupDiDestroyDeviceInfoList TestDestroyDeviceInfoList
 #define SetupDiSetClassInstallParamsW TestSetClassInstallParams

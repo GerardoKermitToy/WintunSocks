@@ -54,5 +54,7 @@ headers and provide the corresponding source and GPLv2 license when distributing
 the modified DLL. This is a modified API build, not an official Wintun release.
 The API-only helper preserves the supplied embedded driver package unchanged;
 the explicit signed-build helper rebuilds and signs the driver and catalogue.
+The patched API upgrades older driver versions in place without deleting other
+clients' devices; the exported Wintun interface remains unchanged.
 Retain the corresponding driver distribution license. Do not represent the
 modified DLL as an official Wintun-signed binary.

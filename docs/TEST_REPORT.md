@@ -133,6 +133,53 @@ health, throughput, preferred-default takeover or a new network-failover matrix.
 No driver rebuild, signing/trust-store change or third-party device mutation was
 part of this fix.
 
+## Older Wintun driver updates without device deletion (2026-12-11)
+
+The previous policy of reusing even an older installed driver is superseded:
+create/open now stage the embedded 0.14.2 package when only older versions exist
+and update devices with the exact Wintun hardware ID in place using
+`DiInstallDevice`, including disabled devices. Version takes priority over INF date and automatic signature
+rank; equal/newer versions are not downgraded. The selected adapter is checked
+again before use, including a new device initially bound to an older package.
+Foreign device removal, global disable/re-enable, forced INF uninstall and
+legacy/orphan sweeps remain absent. Disabled devices also receive the new driver;
+a targeted DICS_DISABLE restores their disabled state if PnP enables them, even
+on a partial update failure. Enabled foreign devices are never disabled as an
+unload workaround. Restoration failures are returned to the caller.
+
+The injected source-level regression suite passed **603 checks in both Release
+and Debug**, covering an old driver with a later INF date, already-staged current
+packages with old device bindings, multiple/current/newer versions, mixed and
+disabled devices, restoration of disabled state after success/partial failure,
+restoration errors, exact MULTI_SZ hardware IDs, unrelated devices, errors and
+reboot requirements. PnP failures do not fall back to deletion or using an old
+driver; `NeedReboot`, `DI_NEEDREBOOT` and `DI_NEEDRESTART` return error 3010.
+These are mocked PnP checks, not a live upgrade/restart test.
+
+The driver was rebuilt with `/INTEGRITYCHECK`, retaining **0.14.2**; the signed
+SYS has PE `FORCE_INTEGRITY`. SYS, regenerated CAT and DLL were signed and
+timestamped with the requested certificate. Authenticode `/pa` verification,
+SYS/INF catalogue membership and byte-for-byte embedded SYS/INF/CAT checks
+passed. The separate `/kp` check still fails for the local certificate chain;
+no trust-store/signing-policy change was made. The installed SDK catalog tools
+failed with `0x8007000B` (x64 managed tool with an x86 Wintrust dependency);
+using the previously prepared matching x64 tool directory succeeded without
+modifying installed SDK or Windows files.
+
+All **10/10 CTest suites passed** in each complete configuration run (Release
+18.03 s, Debug 17.85 s); the eleven offline local-proxy fixture-helper tests also
+passed. All **14 exported names and ordinals** match the previous DLL exactly;
+the public header/export definition and the applications' imports remain
+unchanged. The root, build-output, source-output and Release/Debug application
+DLL copies have the same SHA-256:
+`F836E54B7C0268440D0C6995D5B64176636C80A70C31D1C170A560DF4EA6BEF0`.
+
+Artifacts and offline verification reports:
+`build/wintun-owned/verification-driver-update/`. No driver was installed or
+loaded, no adapter was created and no system route was changed. Real foreign
+VPN-device preservation and an actual in-use driver upgrade/reboot were not
+tested on this machine.
+
 ## Foreign Wintun device preservation and signed 0.14.2 build (2026-12-10)
 
 The Wintun API fix removes automatic legacy/orphan device sweeps and automatic

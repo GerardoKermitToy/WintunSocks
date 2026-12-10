@@ -1,5 +1,5 @@
 diff --git a/api/adapter.c b/api/adapter.c
-index 0dd8c42..d496dd3 100644
+index 0dd8c42..d84cc5d 100644
 --- a/api/adapter.c
 +++ b/api/adapter.c
 @@ -110,80 +110,6 @@ cleanupKey:
@@ -121,7 +121,20 @@ index 0dd8c42..d496dd3 100644
  
      WCHAR TunnelTypeName[MAX_ADAPTER_NAME + 8];
      if (_snwprintf_s(TunnelTypeName, _countof(TunnelTypeName), _TRUNCATE, L"%s Tunnel", TunnelType) == -1)
-@@ -804,12 +731,9 @@ cleanupAdapter:
+@@ -781,6 +708,12 @@ skipSwDevice:
+         goto cleanupCreateContext;
+     }
+ 
++    if (!DriverEnsureAdapter(Adapter->DevInfo, &Adapter->DevInfoData) || !WaitForInterface(Adapter->DevInstanceID))
++    {
++        LastError = LOG_LAST_ERROR(L"Failed to activate current adapter driver");
++        goto cleanupCreateContext;
++    }
++
+     if (!PopulateAdapterData(Adapter))
+     {
+         LastError = LOG(WINTUN_LOG_ERR, L"Failed to populate adapter data");
+@@ -804,12 +737,9 @@ cleanupAdapter:
          WintunCloseAdapter(Adapter);
          Adapter = NULL;
      }
@@ -134,7 +147,36 @@ index 0dd8c42..d496dd3 100644
      return RET_ERROR(Adapter, LastError);
  }
  
-@@ -895,7 +819,6 @@ cleanupAdapter:
+@@ -827,9 +757,18 @@ WintunOpenAdapter(LPCWSTR Name)
+         goto cleanup;
+     }
+ 
++    if (!DriverInstall())
++    {
++        LastError = GetLastError();
++        goto cleanupDeviceInstallationMutex;
++    }
++
+     Adapter = Zalloc(sizeof(*Adapter));
+     if (!Adapter)
++    {
++        LastError = GetLastError();
+         goto cleanupDeviceInstallationMutex;
++    }
+ 
+     HDEVINFO DevInfo =
+         SetupDiGetClassDevsExW(&GUID_DEVCLASS_NET, WINTUN_ENUMERATOR, NULL, DIGCF_PRESENT, NULL, NULL, NULL);
+@@ -876,7 +815,8 @@ WintunOpenAdapter(LPCWSTR Name)
+     }
+     Adapter->DevInfo = DevInfo;
+     Adapter->DevInfoData = DevInfoData;
+-    BOOL Ret = WaitForInterface(Adapter->DevInstanceID) && PopulateAdapterData(Adapter);
++    BOOL Ret = DriverEnsureAdapter(DevInfo, &DevInfoData) && WaitForInterface(Adapter->DevInstanceID) &&
++               PopulateAdapterData(Adapter);
+     Adapter->DevInfo = NULL;
+     if (!Ret)
+     {
+@@ -895,7 +835,6 @@ cleanupAdapter:
  cleanupDeviceInstallationMutex:
      NamespaceReleaseMutex(DeviceInstallationMutex);
  cleanup:
@@ -280,41 +322,121 @@ index affbd09..7f1b3ef 100644
 -    SetupDiDestroyDeviceInfoList(DevInfo);
 -}
 \ No newline at end of file
+diff --git a/api/api.vcxproj b/api/api.vcxproj
+index d0d0dcb..2dfe7f3 100644
+--- a/api/api.vcxproj
++++ b/api/api.vcxproj
+@@ -34,9 +34,9 @@
+       <PreprocessorDefinitions Condition="'$(Platform)'=='ARM'">WANT_ARM64_WOW64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+     </ResourceCompile>
+     <Link>
+-      <DelayLoadDLLs>advapi32.dll;api-ms-win-devices-query-l1-1-0.dll;api-ms-win-devices-swdevice-l1-1-0.dll;cfgmgr32.dll;iphlpapi.dll;ole32.dll;nci.dll;setupapi.dll;shlwapi.dll;version.dll</DelayLoadDLLs>
++      <DelayLoadDLLs>advapi32.dll;api-ms-win-devices-query-l1-1-0.dll;api-ms-win-devices-swdevice-l1-1-0.dll;cfgmgr32.dll;iphlpapi.dll;ole32.dll;nci.dll;setupapi.dll;newdev.dll;shlwapi.dll;version.dll</DelayLoadDLLs>
+       <DelayLoadDLLs Condition="'$(Platform)'!='ARM64'">shell32.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+-      <AdditionalDependencies>Cfgmgr32.lib;Iphlpapi.lib;onecore.lib;$(IntDir)nci.lib;ntdll.lib;Setupapi.lib;shlwapi.lib;swdevice.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
++      <AdditionalDependencies>Cfgmgr32.lib;Iphlpapi.lib;onecore.lib;$(IntDir)nci.lib;ntdll.lib;Setupapi.lib;newdev.lib;shlwapi.lib;swdevice.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
+       <SubSystem>Windows</SubSystem>
+     </Link>
 diff --git a/api/driver.c b/api/driver.c
-index 4ed0d76..d9ccc61 100644
+index 4ed0d76..1e07197 100644
 --- a/api/driver.c
 +++ b/api/driver.c
-@@ -25,97 +25,6 @@
+@@ -7,6 +7,8 @@
+ #include <winternl.h>
+ #include <cfgmgr32.h>
+ #include <SetupAPI.h>
++#include <newdev.h>
++#include <devpkey.h>
+ #include <devguid.h>
+ #include <ndisguid.h>
+ #include <Shlwapi.h>
+@@ -25,120 +27,229 @@
  
  #pragma warning(disable : 4221) /* nonstandard: address of automatic in initializer */
  
 -struct _SP_DEVINFO_DATA_LIST
--{
++static BOOL
++IsNewer(
++    _In_ const FILETIME *DriverDate1,
++    _In_ DWORDLONG DriverVersion1,
++    _In_ const FILETIME *DriverDate2,
++    _In_ DWORDLONG DriverVersion2)
+ {
 -    SP_DEVINFO_DATA Data;
 -    struct _SP_DEVINFO_DATA_LIST *Next;
 -};
--
--static _Return_type_success_(return != FALSE)
--BOOL
++    /* Version is authoritative; a later build date must not keep 0.14.1 over 0.14.2. */
++    if (DriverVersion1 != DriverVersion2)
++        return DriverVersion1 > DriverVersion2;
++    if (DriverDate1->dwHighDateTime > DriverDate2->dwHighDateTime)
++        return TRUE;
++    if (DriverDate1->dwHighDateTime < DriverDate2->dwHighDateTime)
++        return FALSE;
++
++    if (DriverDate1->dwLowDateTime > DriverDate2->dwLowDateTime)
++        return TRUE;
++    if (DriverDate1->dwLowDateTime < DriverDate2->dwLowDateTime)
++        return FALSE;
++
++    return FALSE;
++}
+ 
+ static _Return_type_success_(return != FALSE)
+ BOOL
 -DisableAllOurAdapters(_In_ HDEVINFO DevInfo, _Inout_ SP_DEVINFO_DATA_LIST **DisabledAdapters)
--{
++SelectNewestDriver(_In_ HDEVINFO DevInfo, _In_ SP_DEVINFO_DATA *DevInfoData, _Out_ SP_DRVINFO_DATA_W *Selected)
+ {
 -    DWORD LastError = ERROR_SUCCESS;
 -    for (DWORD EnumIndex = 0;; ++EnumIndex)
--    {
++    *Selected = (SP_DRVINFO_DATA_W){ .cbSize = sizeof(*Selected) };
++    for (DWORD Index = 0;; ++Index)
+     {
 -        SP_DEVINFO_DATA_LIST *DeviceNode = Zalloc(sizeof(*DeviceNode));
 -        if (!DeviceNode)
 -            return FALSE;
 -        DeviceNode->Data.cbSize = sizeof(SP_DEVINFO_DATA);
 -        if (!SetupDiEnumDeviceInfo(DevInfo, EnumIndex, &DeviceNode->Data))
--        {
--            if (GetLastError() == ERROR_NO_MORE_ITEMS)
++        SP_DRVINFO_DATA_W Candidate = { .cbSize = sizeof(Candidate) };
++        if (!SetupDiEnumDriverInfoW(DevInfo, DevInfoData, SPDIT_COMPATDRIVER, Index, &Candidate))
+         {
+             if (GetLastError() == ERROR_NO_MORE_ITEMS)
 -            {
 -                Free(DeviceNode);
 -                break;
 -            }
 -            goto cleanupDeviceNode;
--        }
--
++                return TRUE;
++            LOG_LAST_ERROR(L"Failed to enumerate compatible drivers");
++            return FALSE;
+         }
++        if (IsNewer(&Candidate.DriverDate, Candidate.DriverVersion, &Selected->DriverDate, Selected->DriverVersion))
++            *Selected = Candidate;
++    }
++}
++
++static _Return_type_success_(return != FALSE)
++BOOL
++AdapterDriverVersion(_In_ HDEVINFO DevInfo, _In_ SP_DEVINFO_DATA *DevInfoData, _Out_ DWORDLONG *Version)
++{
++    WCHAR Text[64] = { 0 };
++    DEVPROPTYPE Type;
++    DWORD Size;
++    if (!SetupDiGetDevicePropertyW(
++            DevInfo, DevInfoData, &DEVPKEY_Device_DriverVersion, &Type, (BYTE *)Text, sizeof(Text), &Size, 0))
++        return FALSE;
++    if (Type != DEVPROP_TYPE_STRING || Size < sizeof(WCHAR) || Size > sizeof(Text) ||
++        Size % sizeof(WCHAR) || Text[Size / sizeof(WCHAR) - 1])
++        return RET_ERROR(FALSE, ERROR_INVALID_DATA);
++    unsigned Major, Minor, Release, Build;
++    WCHAR Extra;
++    if (swscanf_s(Text, L"%u.%u.%u.%u%c", &Major, &Minor, &Release, &Build, &Extra, 1) != 4 ||
++        Major > 0xffff || Minor > 0xffff || Release > 0xffff || Build > 0xffff)
++        return RET_ERROR(FALSE, ERROR_INVALID_DATA);
++    *Version = (DWORDLONG)Major << 48 | (DWORDLONG)Minor << 32 | (DWORDLONG)Release << 16 | Build;
++    return TRUE;
++}
+ 
 -        DEVPROPTYPE PropType;
 -        WCHAR Name[MAX_ADAPTER_NAME] = L"<unknown>";
 -        SetupDiGetDevicePropertyW(
@@ -326,19 +448,86 @@ index 4ed0d76..d9ccc61 100644
 -            MAX_ADAPTER_NAME * sizeof(Name[0]),
 -            NULL,
 -            0);
--
++_Use_decl_annotations_
++BOOL
++DriverEnsureAdapter(HDEVINFO DevInfo, SP_DEVINFO_DATA *DevInfoData)
++{
++    SP_DEVINSTALL_PARAMS_W Params = { .cbSize = sizeof(Params) };
++    if (!SetupDiGetDeviceInstallParamsW(DevInfo, DevInfoData, &Params))
++        return FALSE;
++    if (Params.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART))
++        return RET_ERROR(FALSE, ERROR_SUCCESS_REBOOT_REQUIRED);
+ 
 -        ULONG Status, ProblemCode;
 -        if (CM_Get_DevNode_Status(&Status, &ProblemCode, DeviceNode->Data.DevInst, 0) != CR_SUCCESS ||
 -            ((Status & DN_HAS_PROBLEM) && ProblemCode == CM_PROB_DISABLED))
 -            goto cleanupDeviceNode;
--
++    DWORDLONG Version;
++    if (!AdapterDriverVersion(DevInfo, DevInfoData, &Version))
++        return FALSE;
++    if (Version >= WINTUN_INF_VERSION)
++        return TRUE;
+ 
 -        LOG(WINTUN_LOG_INFO, L"Disabling adapter \"%s\"", Name);
 -        if (!AdapterDisableInstance(DevInfo, &DeviceNode->Data))
--        {
++    /* OpenAdapter can reach this guard directly, not only via the update scan. */
++    ULONG Status, Problem;
++    CONFIGRET Ret = CM_Get_DevNode_Status(&Status, &Problem, DevInfoData->DevInst, 0);
++    if (Ret != CR_SUCCESS)
++        return RET_ERROR(FALSE, CM_MapCrToWin32Err(Ret, ERROR_GEN_FAILURE));
++    BOOL WasDisabled = (Status & DN_HAS_PROBLEM) && Problem == CM_PROB_DISABLED;
++
++    /* Explicit selection upgrades an older device even if its older, differently
++     * signed INF has a better Windows rank. Never select a downgrade or a null
++     * driver, and never remove or globally disable devices to unload the driver. */
++    Params.Flags |= DI_QUIETINSTALL;
++    if (!SetupDiSetDeviceInstallParamsW(DevInfo, DevInfoData, &Params) ||
++        !SetupDiBuildDriverInfoList(DevInfo, DevInfoData, SPDIT_COMPATDRIVER))
++        return FALSE;
++    DWORD LastError = ERROR_SUCCESS;
++    SP_DRVINFO_DATA_W Selected;
++    if (!SelectNewestDriver(DevInfo, DevInfoData, &Selected))
++        LastError = GetLastError();
++    else if (Selected.DriverVersion < WINTUN_INF_VERSION || Selected.DriverVersion <= Version)
++        LastError = ERROR_REVISION_MISMATCH;
++    else
++    {
++        BOOL NeedReboot = FALSE;
++        LOG(WINTUN_LOG_INFO, L"Updating existing adapter driver without removing the device");
++        if (!DiInstallDevice(NULL, DevInfo, DevInfoData, &Selected, 0, &NeedReboot))
++            LastError = LOG_LAST_ERROR(L"Failed to update adapter driver");
++        else if (NeedReboot)
++            LastError = ERROR_SUCCESS_REBOOT_REQUIRED;
++
++        /* PnP can enable a previously disabled device, even on an update error.
++         * Restore only that exact device's original state, never all adapters. */
++        if (WasDisabled)
+         {
 -            LOG_LAST_ERROR(L"Failed to disable adapter \"%s\"", Name);
 -            LastError = LastError != ERROR_SUCCESS ? LastError : GetLastError();
 -            goto cleanupDeviceNode;
--        }
++            if (!AdapterDisableInstance(DevInfo, DevInfoData))
++                LastError = LOG_LAST_ERROR(L"Failed to restore adapter's disabled state");
++            else
++            {
++                Ret = CM_Get_DevNode_Status(&Status, &Problem, DevInfoData->DevInst, 0);
++                if (Ret != CR_SUCCESS)
++                    LastError = CM_MapCrToWin32Err(Ret, ERROR_GEN_FAILURE);
++                else if (!(Status & DN_HAS_PROBLEM) || Problem != CM_PROB_DISABLED)
++                    LastError = ERROR_SUCCESS_REBOOT_REQUIRED;
++            }
++        }
++        if (!LastError)
++        {
++            if (!SetupDiGetDeviceInstallParamsW(DevInfo, DevInfoData, &Params))
++                LastError = GetLastError();
++            else if (Params.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART))
++                LastError = ERROR_SUCCESS_REBOOT_REQUIRED;
++            else if (!AdapterDriverVersion(DevInfo, DevInfoData, &Version))
++                LastError = GetLastError();
++            else if (Version < WINTUN_INF_VERSION)
++                LastError = ERROR_REVISION_MISMATCH;
+         }
 -
 -        DeviceNode->Next = *DisabledAdapters;
 -        *DisabledAdapters = DeviceNode;
@@ -346,17 +535,22 @@ index 4ed0d76..d9ccc61 100644
 -
 -    cleanupDeviceNode:
 -        Free(DeviceNode);
--    }
--    return RET_ERROR(TRUE, LastError);
--}
--
--static _Return_type_success_(return != FALSE)
--BOOL
+     }
++    SetupDiDestroyDriverInfoList(DevInfo, DevInfoData, SPDIT_COMPATDRIVER);
+     return RET_ERROR(TRUE, LastError);
+ }
+ 
+ static _Return_type_success_(return != FALSE)
+ BOOL
 -EnableAllOurAdapters(_In_ HDEVINFO DevInfo, _In_ SP_DEVINFO_DATA_LIST *AdaptersToEnable)
--{
++IsWintunAdapter(_In_ HDEVINFO DevInfo, _In_ SP_DEVINFO_DATA *DevInfoData, _Out_ BOOL *Matches)
+ {
 -    DWORD LastError = ERROR_SUCCESS;
 -    for (SP_DEVINFO_DATA_LIST *DeviceNode = AdaptersToEnable; DeviceNode; DeviceNode = DeviceNode->Next)
--    {
++    *Matches = FALSE;
++    DWORD Type, Size = 0;
++    if (!SetupDiGetDeviceRegistryPropertyW(DevInfo, DevInfoData, SPDRP_HARDWAREID, &Type, NULL, 0, &Size))
+     {
 -        DEVPROPTYPE PropType;
 -        WCHAR Name[MAX_ADAPTER_NAME] = L"<unknown>";
 -        SetupDiGetDevicePropertyW(
@@ -375,14 +569,105 @@ index 4ed0d76..d9ccc61 100644
 -            LOG_LAST_ERROR(L"Failed to enable adapter \"%s\"", Name);
 -            LastError = LastError != ERROR_SUCCESS ? LastError : GetLastError();
 -        }
--    }
--    return RET_ERROR(TRUE, LastError);
--}
++        DWORD Error = GetLastError();
++        if (Error == ERROR_INVALID_DATA) /* Unrelated devices can have no hardware ID. */
++            return TRUE;
++        if (Error != ERROR_INSUFFICIENT_BUFFER)
++            return RET_ERROR(FALSE, Error);
+     }
++    if (Size < 2 * sizeof(WCHAR) || Size % sizeof(WCHAR))
++        return RET_ERROR(FALSE, ERROR_INVALID_DATA);
++    WCHAR *Ids = Zalloc(Size);
++    if (!Ids)
++        return FALSE;
++    DWORD LastError = ERROR_SUCCESS, ActualSize;
++    if (!SetupDiGetDeviceRegistryPropertyW(DevInfo, DevInfoData, SPDRP_HARDWAREID, &Type, (BYTE *)Ids, Size, &ActualSize))
++        LastError = GetLastError();
++    else if (Type != REG_MULTI_SZ || ActualSize < 2 * sizeof(WCHAR) || ActualSize > Size ||
++             ActualSize % sizeof(WCHAR) || Ids[ActualSize / sizeof(WCHAR) - 1] || Ids[ActualSize / sizeof(WCHAR) - 2])
++        LastError = ERROR_INVALID_DATA;
++    else
++        for (const WCHAR *Id = Ids; *Id; Id += wcslen(Id) + 1)
++            if (!_wcsicmp(Id, WINTUN_HWID))
++            {
++                *Matches = TRUE;
++                break;
++            }
++    Free(Ids);
+     return RET_ERROR(TRUE, LastError);
+ }
+ 
+-static BOOL
+-IsNewer(
+-    _In_ const FILETIME *DriverDate1,
+-    _In_ DWORDLONG DriverVersion1,
+-    _In_ const FILETIME *DriverDate2,
+-    _In_ DWORDLONG DriverVersion2)
++static _Return_type_success_(return != FALSE)
++BOOL
++UpgradeExistingAdapters(VOID)
+ {
+-    if (DriverDate1->dwHighDateTime > DriverDate2->dwHighDateTime)
+-        return TRUE;
+-    if (DriverDate1->dwHighDateTime < DriverDate2->dwHighDateTime)
+-        return FALSE;
 -
- static BOOL
- IsNewer(
-     _In_ const FILETIME *DriverDate1,
-@@ -245,29 +154,10 @@ static BOOL EnsureWintunUnloaded(VOID)
+-    if (DriverDate1->dwLowDateTime > DriverDate2->dwLowDateTime)
+-        return TRUE;
+-    if (DriverDate1->dwLowDateTime < DriverDate2->dwLowDateTime)
+-        return FALSE;
+-
+-    if (DriverVersion1 > DriverVersion2)
+-        return TRUE;
+-    if (DriverVersion1 < DriverVersion2)
++    /* Match the exact hardware ID, including legacy ROOT\\NET devices. Names,
++     * problem status and the enumerator are never evidence of ownership. */
++    HDEVINFO DevInfo = SetupDiGetClassDevsExW(&GUID_DEVCLASS_NET, NULL, NULL, DIGCF_PRESENT, NULL, NULL, NULL);
++    if (DevInfo == INVALID_HANDLE_VALUE)
+         return FALSE;
+-
+-    return FALSE;
++    DWORD LastError = ERROR_SUCCESS;
++    BOOL NeedReboot = FALSE;
++    for (DWORD Index = 0;; ++Index)
++    {
++        SP_DEVINFO_DATA Data = { .cbSize = sizeof(Data) };
++        if (!SetupDiEnumDeviceInfo(DevInfo, Index, &Data))
++        {
++            if (GetLastError() != ERROR_NO_MORE_ITEMS)
++                LastError = GetLastError();
++            break;
++        }
++        BOOL Matches;
++        if (!IsWintunAdapter(DevInfo, &Data, &Matches))
++        {
++            LastError = GetLastError();
++            break;
++        }
++        if (!Matches)
++            continue;
++        if (!DriverEnsureAdapter(DevInfo, &Data))
++        {
++            DWORD Error = GetLastError();
++            if (Error == ERROR_SUCCESS_REBOOT_REQUIRED)
++                NeedReboot = TRUE;
++            else
++            {
++                LastError = Error;
++                break;
++            }
++        }
++    }
++    SetupDiDestroyDeviceInfoList(DevInfo);
++    if (!LastError && NeedReboot)
++        LastError = ERROR_SUCCESS_REBOOT_REQUIRED;
++    if (LastError == ERROR_SUCCESS_REBOOT_REQUIRED)
++        LOG(WINTUN_LOG_ERR, L"Driver update requires a system restart; refusing to use the old driver");
++    return RET_ERROR(TRUE, LastError);
+ }
+ 
+ static _Return_type_success_(return != 0)
+@@ -245,29 +356,10 @@ static BOOL EnsureWintunUnloaded(VOID)
      return !Loaded;
  }
  
@@ -413,19 +698,21 @@ index 4ed0d76..d9ccc61 100644
      static const DWORDLONG OurDriverVersion = WINTUN_INF_VERSION;
      HANDLE DriverInstallationLock = NamespaceTakeDriverInstallationMutex();
      if (!DriverInstallationLock)
-@@ -301,8 +191,6 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
+@@ -299,71 +391,25 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
+         LastError = LOG_LAST_ERROR(L"Failed building adapter driver info list");
+         goto cleanupDevInfo;
      }
-     FILETIME DriverDate = { 0 };
-     DWORDLONG DriverVersion = 0;
+-    FILETIME DriverDate = { 0 };
+-    DWORDLONG DriverVersion = 0;
 -    HDEVINFO DevInfoExistingAdapters = INVALID_HANDLE_VALUE;
 -    SP_DEVINFO_DATA_LIST *ExistingAdapters = NULL;
-     for (DWORD EnumIndex = 0;; ++EnumIndex)
-     {
-         SP_DRVINFO_DATA_W DrvInfoData = { .cbSize = sizeof(SP_DRVINFO_DATA_W) };
-@@ -310,45 +198,13 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
-         {
-             if (GetLastError() == ERROR_NO_MORE_ITEMS)
-                 break;
+-    for (DWORD EnumIndex = 0;; ++EnumIndex)
+-    {
+-        SP_DRVINFO_DATA_W DrvInfoData = { .cbSize = sizeof(SP_DRVINFO_DATA_W) };
+-        if (!SetupDiEnumDriverInfoW(DevInfo, &DevInfoData, SPDIT_COMPATDRIVER, EnumIndex, &DrvInfoData))
+-        {
+-            if (GetLastError() == ERROR_NO_MORE_ITEMS)
+-                break;
 -            continue;
 -        }
 -        if (IsNewer(&OurDriverDate, OurDriverVersion, &DrvInfoData.DriverDate, DrvInfoData.DriverVersion))
@@ -464,26 +751,41 @@ index 4ed0d76..d9ccc61 100644
 -            if (!SetupUninstallOEMInfW(InfFileName, SUOI_FORCEDELETE, NULL))
 -                LOG_LAST_ERROR(L"Unable to remove existing driver %s", InfFileName);
 -            continue;
-+            LastError = LOG_LAST_ERROR(L"Failed to enumerate compatible drivers");
-+            SetupDiDestroyDriverInfoList(DevInfo, &DevInfoData, SPDIT_COMPATDRIVER);
-+            goto cleanupDevInfo;
-         }
-+        /* All existing Wintun devices belong to their clients, not this DLL.
-+         * Reuse even an older compatible package; never disable devices, wait
-+         * for a shared driver to unload or force-delete its INF to upgrade. */
-         if (!IsNewer(&DrvInfoData.DriverDate, DrvInfoData.DriverVersion, &DriverDate, DriverVersion))
-             continue;
-         DriverDate = DrvInfoData.DriverDate;
-@@ -363,7 +219,7 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
-             (DWORD)((DriverVersion & 0xffff000000000000) >> 48),
-             (DWORD)((DriverVersion & 0x0000ffff00000000) >> 32));
-         LastError = ERROR_SUCCESS;
+-        }
+-        if (!IsNewer(&DrvInfoData.DriverDate, DrvInfoData.DriverVersion, &DriverDate, DriverVersion))
+-            continue;
+-        DriverDate = DrvInfoData.DriverDate;
+-        DriverVersion = DrvInfoData.DriverVersion;
+-    }
++    SP_DRVINFO_DATA_W Selected;
++    BOOL Found = SelectNewestDriver(DevInfo, &DevInfoData, &Selected);
++    if (!Found)
++        LastError = GetLastError();
+     SetupDiDestroyDriverInfoList(DevInfo, &DevInfoData, SPDIT_COMPATDRIVER);
++    if (!Found)
++        goto cleanupDevInfo;
+ 
+-    if (DriverVersion)
++    if (Selected.DriverVersion >= OurDriverVersion)
+     {
+         LOG(WINTUN_LOG_INFO,
+-            L"Using existing driver %u.%u",
+-            (DWORD)((DriverVersion & 0xffff000000000000) >> 48),
+-            (DWORD)((DriverVersion & 0x0000ffff00000000) >> 32));
+-        LastError = ERROR_SUCCESS;
 -        goto cleanupExistingAdapters;
++            L"Using existing driver %u.%u.%u.%u",
++            (DWORD)(Selected.DriverVersion >> 48),
++            (DWORD)((Selected.DriverVersion >> 32) & 0xffff),
++            (DWORD)((Selected.DriverVersion >> 16) & 0xffff),
++            (DWORD)(Selected.DriverVersion & 0xffff));
++        if (!UpgradeExistingAdapters())
++            LastError = GetLastError();
 +        goto cleanupDevInfo;
      }
  
      LOG(WINTUN_LOG_INFO,
-@@ -374,7 +230,7 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
+@@ -374,7 +420,7 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
      if (!ResourceCreateTemporaryDirectory(RandomTempSubDirectory))
      {
          LastError = LOG_LAST_ERROR(L"Failed to create temporary folder %s", RandomTempSubDirectory);
@@ -492,7 +794,16 @@ index 4ed0d76..d9ccc61 100644
      }
  
      WCHAR CatPath[MAX_PATH] = { 0 };
-@@ -431,14 +287,6 @@ cleanupDelete:
+@@ -424,6 +470,8 @@ DriverInstall(HDEVINFO *DevInfoExistingAdaptersForCleanup, SP_DEVINFO_DATA_LIST
+     LOG(WINTUN_LOG_INFO, L"Installing driver");
+     if (!SetupCopyOEMInfW(InfPath, NULL, SPOST_NONE, 0, NULL, 0, NULL, NULL))
+         LastError = LOG_LAST_ERROR(L"Could not install driver %s to store", InfPath);
++    else if (!UpgradeExistingAdapters())
++        LastError = GetLastError();
+ 
+ cleanupDelete:
+     DeleteFileW(CatPath);
+@@ -431,14 +479,6 @@ cleanupDelete:
      DeleteFileW(InfPath);
  cleanupDirectory:
      RemoveDirectoryW(RandomTempSubDirectory);
@@ -507,7 +818,7 @@ index 4ed0d76..d9ccc61 100644
  cleanupDevInfo:
      SetupDiDestroyDeviceInfoList(DevInfo);
  cleanupDriverInstallationLock:
-@@ -451,8 +299,6 @@ BOOL WINAPI WintunDeleteDriver(VOID)
+@@ -451,8 +491,6 @@ BOOL WINAPI WintunDeleteDriver(VOID)
  {
      DWORD LastError = ERROR_SUCCESS;
  
@@ -517,10 +828,10 @@ index 4ed0d76..d9ccc61 100644
      if (!DriverInstallationLock)
      {
 diff --git a/api/driver.h b/api/driver.h
-index dae4e9b..be77ead 100644
+index dae4e9b..cd5987f 100644
 --- a/api/driver.h
 +++ b/api/driver.h
-@@ -11,17 +11,11 @@
+@@ -11,17 +11,17 @@
  
  #define WINTUN_HWID L"Wintun"
  
@@ -528,15 +839,20 @@ index dae4e9b..be77ead 100644
 -
 -VOID
 -DriverInstallDeferredCleanup(_In_ HDEVINFO DevInfoExistingAdapters, _In_opt_ SP_DEVINFO_DATA_LIST *ExistingAdapters);
--
-+// Reuse an installed compatible driver without upgrading/unloading shared devices.
++// Stage the embedded package when older/missing and update existing devices in place.
++_Must_inspect_result_
++_Return_type_success_(return != FALSE)
++BOOL
++DriverInstall(VOID);
+ 
++// Require at least the embedded version on this device; never remove its devnode.
  _Must_inspect_result_
  _Return_type_success_(return != FALSE)
  BOOL
 -DriverInstall(
 -    _Out_ HDEVINFO *DevInfoExistingAdaptersForCleanup,
 -    _Out_ SP_DEVINFO_DATA_LIST **ExistingAdaptersForCleanup);
-+DriverInstall(VOID);
++DriverEnsureAdapter(_In_ HDEVINFO DevInfo, _Inout_ SP_DEVINFO_DATA *DevInfoData);
  
  /**
   * @copydoc WINTUN_DELETE_DRIVER_FUNC
