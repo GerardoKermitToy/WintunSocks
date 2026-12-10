@@ -117,6 +117,22 @@ import tables, and `app-version` uses Windows PowerShell to inspect their versio
 resources without starting either application. `app-build-metadata` verifies
 application PDBs, filename-only CodeView references and DLL runtime imports.
 The resolver tests inject native calls rather than performing real DNS queries.
+The `tcp` suite runs the production bridge with an in-memory adapter, a numeric
+loopback SOCKS5 CONNECT proxy and a test-only bridge clock. It verifies that
+acknowledged downstream progress refreshes the five-minute idle deadline, while
+no ACK or a duplicate ACK without progress does not; a completed transfer still
+expires when genuinely idle. All four proxy/target IPv4/IPv6 combinations are
+covered, without real adapters, route changes, DNS, remote targets, half-close
+scenarios or PCB ownership checks. Run it independently with:
+
+```powershell
+cmake --build --preset release --target tcp-tests --parallel
+```
+
+```powershell
+ctest --preset release -R '^tcp$'
+```
+
 The `udp` suite runs the production bridge with an in-memory adapter and a
 loopback SOCKS5 UDP ASSOCIATE relay. Reply-name resolution is injected: there is
 no external DNS, remote traffic, Wintun adapter, route mutation or TCP data-plane

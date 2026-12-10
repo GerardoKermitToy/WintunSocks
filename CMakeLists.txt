@@ -107,6 +107,13 @@ if(BUILD_TESTING)
   target_compile_options(loopback-tests PRIVATE /W4 /permissive- /utf-8)
   add_test(NAME loopback COMMAND loopback-tests)
   set_tests_properties(loopback PROPERTIES TIMEOUT 30)
+  # TCP idle regressions: production bridge with a memory adapter, loopback
+  # CONNECT proxy and test-only bridge clock. No half-close/PCB ownership tests.
+  add_executable(tcp-tests tests/tcp_bridge_tests.cpp src/pbuf_queue.cpp)
+  target_link_libraries(tcp-tests PRIVATE proxy_support lwip)
+  target_compile_options(tcp-tests PRIVATE /W4 /permissive- /utf-8)
+  add_test(NAME tcp COMMAND tcp-tests)
+  set_tests_properties(tcp PROPERTIES TIMEOUT 30)
   # UDP-only production-bridge regressions: memory adapter, loopback relay and
   # injected DNS. No real Wintun, route mutation, remote traffic or TCP tests.
   add_executable(udp-tests tests/udp_bridge_tests.cpp tests/packet_tests.cpp src/pbuf_queue.cpp)
@@ -117,7 +124,7 @@ if(BUILD_TESTING)
 endif()
 # Direct imports are resolved before main, including in tests that link adapter code.
 if(EXISTS "${CMAKE_SOURCE_DIR}/wintun.dll")
-  foreach(binary IN ITEMS wintun-socks wintun-socksw unit-tests memory-tests shutdown-tests loopback-tests udp-tests)
+  foreach(binary IN ITEMS wintun-socks wintun-socksw unit-tests memory-tests shutdown-tests loopback-tests tcp-tests udp-tests)
     if(TARGET ${binary})
       add_custom_command(TARGET ${binary} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/wintun.dll" "$<TARGET_FILE_DIR:${binary}>/wintun.dll")

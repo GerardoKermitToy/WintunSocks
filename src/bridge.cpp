@@ -246,7 +246,10 @@ err_t Bridge::Impl::TcpFlow::receive(void* arg, tcp_pcb*, pbuf* p, err_t) {
     } catch (...) { return ERR_MEM; }
 }
 err_t Bridge::Impl::TcpFlow::sent(void* arg, tcp_pcb*, u16_t) {
-    static_cast<TcpFlow*>(arg)->upstream.activate(); return ERR_OK;
+    auto& flow = *static_cast<TcpFlow*>(arg);
+    // ACKs are downstream progress even when all proxy bytes are buffered in lwIP.
+    flow.activity = now_ms();
+    flow.upstream.activate(); return ERR_OK;
 }
 void Bridge::Impl::TcpFlow::dispatch(void* arg) {
     auto& flow = *static_cast<TcpFlow*>(arg);
