@@ -68,9 +68,15 @@ Merely loading the DLL, querying metadata or closing a handle performs no update
 
 `WintunCreateAdapter` marks its private descriptor as owning the newly created
 device. `WintunCloseAdapter` removes only that owned instance. Descriptors from
-`WintunOpenAdapter` do not authorize PnP removal. The application does not import
-`WintunOpenAdapter` or `WintunDeleteDriver`; the DLL's explicit uninstall API is
-not used by this application and no longer triggers an orphan sweep.
+`WintunOpenAdapter` do not themselves authorize PnP removal. The application
+imports `WintunOpenAdapter` to reserve an idle, same-name adapter's driver session
+before replacing that exact device under its instance mutex. It verifies the
+interface GUID and exact Wintun hardware ID, removes only the selected PnP device,
+then creates a clean adapter. Disabled same-name Wintun devices can be removed
+without enabling them. No other device is adopted, disabled or removed, and a
+busy driver session is preserved. The application never imports or calls
+`WintunDeleteDriver`; the DLL's explicit uninstall API is not used and no longer
+triggers an orphan sweep.
 
 The DLL keeps the original exported function set and calling conventions. Both
 applications use only the standard, directly imported Wintun API: no additional
@@ -170,7 +176,7 @@ adapter closure, older-driver updates, equal/newer reuse, mixed/disabled/unrelat
 hardware, exact MULTI_SZ matching, pending reboot, error handling and first-install
 staging without real PnP or driver changes. It does not load
 `wintun.dll`. `wintun-imports` verifies the standard API imports and rejects
-nonstandard, open-adapter and global-uninstall imports using PE metadata only.
+nonstandard and global-uninstall imports using PE metadata only.
 The API build helper verifies the DLL's exported function set against the
 upstream definition file. Ordinary CTest suites remain adapter/route-free.
 

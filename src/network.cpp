@@ -150,9 +150,6 @@ Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const Adapte
         for (size_t i = 8; i < address6.size(); i += 4) { const auto n = random_u32(); memcpy(address6.data() + i, &n, 4); }
         address6.back() |= 1; // never the subnet-router anycast address
     }
-    NET_LUID existing{};
-    if (ConvertInterfaceAliasToLuid(widen(name).c_str(), &existing) == NO_ERROR)
-        throw std::runtime_error("Interface already exists; refusing to modify it: " + name);
     try {
         check_stop(stop_);
         adapter_ = WintunCreateAdapter(widen(name).c_str(), adapter_tunnel_type, nullptr);

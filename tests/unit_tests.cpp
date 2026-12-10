@@ -1,3 +1,4 @@
+#include "adapter_reuse.hpp"
 #include "network.hpp"
 #include "protocol.hpp"
 #include <array>
@@ -18,6 +19,22 @@ void check(bool value, const char* name) { ++checks; if (!value) throw std::runt
 void throws(const std::function<void()>& action, const char* name) {
     bool threw = false; try { action(); } catch (const std::exception&) { threw = true; }
     check(threw, name);
+}
+void test_adapter_reclaim_identity() {
+    constexpr wchar_t exact[] = L"Wintun\0";
+    constexpr wchar_t mixed[] = L"Other\0wInTuN\0Other2\0";
+    constexpr wchar_t prefix[] = L"WintunExtra\0";
+    constexpr wchar_t suffix[] = L"OtherWintun\0";
+    constexpr wchar_t single_null[] = L"Wintun";
+    constexpr wchar_t trailing_data[] = L"Wintun\0\0Other\0";
+    constexpr wchar_t empty[] = L"\0";
+    check(ws::wintun_hardware_ids(exact), "adapter reclaim accepts the exact Wintun hardware ID");
+    check(ws::wintun_hardware_ids(mixed), "adapter reclaim checks all MULTI_SZ entries without case sensitivity");
+    for (const auto ids : {std::span<const wchar_t>(prefix), std::span<const wchar_t>(suffix),
+            std::span<const wchar_t>(single_null), std::span<const wchar_t>(trailing_data),
+            std::span<const wchar_t>(empty), std::span<const wchar_t>()})
+        check(!ws::wintun_hardware_ids(ids), "adapter reclaim rejects foreign or malformed hardware IDs");
+    throws([] { ws::reclaim_adapter(""); }, "adapter reclaim rejects an empty identity without native mutations");
 }
 void test_adapter_names() {
     auto proxy = ws::parse_proxy("127.0.0.1:1234");
@@ -194,6 +211,7 @@ int main() {
         ws::Winsock winsock;
         test_options(check);
         test_adapter_names();
+        test_adapter_reclaim_identity();
         test_route_policy();
         test_routes(check);
         test_packet_filter(check);

@@ -65,7 +65,7 @@ boundary. This format replaces the credentials-only checksum; update external
 controllers together with the application, and stop old instances before
 replacing them.
 
-An existing interface with the same alias is never modified or adopted.
+An existing Wintun interface with the same alias does not prevent restart.
 The application acquires:
 
 ```text
@@ -75,8 +75,17 @@ Global\WintunSocks.Instance.<lowercase-interface-alias>
 before DNS, stale-profile cleanup or adapter creation, and holds ownership
 through all cleanup. A duplicate is rejected with exit code `1` before changing
 an active instance's events. Mutex ownership, not existence of an observer's
-handle, identifies an active run. An unowned or abandoned mutex is reusable;
-an existing adapter still causes startup refusal.
+handle, identifies an active run. An unowned or abandoned mutex is reusable.
+With a free lock, the application automatically replaces an idle same-name
+Wintun before DNS and routing snapshots, discarding its old addresses/routes.
+The exact interface GUID and Wintun hardware ID select the only device eligible
+for removal; an unrelated device is never removed because of its display name.
+A driver session is reserved before removal to protect active clients outside
+the mutex protocol. A disabled selected Wintun is removed without enabling it.
+The replacement uses the normal temporary-adapter lifecycle and is removed on
+exit. This is replacement under the same alias, not preservation of the old
+GUID, interface index, addresses or settings. Required reboots and PnP errors
+remain startup errors, never a reason to reboot Windows automatically.
 
 ## Socket binding
 

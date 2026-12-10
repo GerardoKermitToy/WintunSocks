@@ -1,3 +1,4 @@
+#include "adapter_reuse.hpp"
 #include "network_changes.hpp"
 #include "options.hpp"
 #include "bridge.hpp"
@@ -79,6 +80,7 @@ Opening alone does not stop the app; close the event handle after signaling it.
 Readiness: wait on Global\WintunSocks.Completed.<adapter-name>; precreation is supported.
 Use a manual-reset, initially unsignaled event; the app sets it after setup.
 A separate instance mutex protects the adapter; retained event handles allow restart.
+An idle same-name Wintun is automatically replaced; active instances are not taken over.
 Without --default-route, unbound apps normally keep the original route.
 Routes are system-wide: explicit --route also affects other traffic to that prefix.
 No direct fallback if SOCKS fails: TCP RST / UDP ICMP Port Unreachable.
@@ -114,7 +116,12 @@ int run_application(int argc, char** argv) {
     ws::Winsock winsock;
     // Serialize the entire lifecycle, including DNS, stale-profile cleanup and
     // adapter teardown. Notification handles do not identify a running instance.
-    stop.claim_adapter(ws::adapter_name(options.proxy, options.adapter.ipv6));
+    const auto alias = ws::adapter_name(options.proxy, options.adapter.ipv6);
+    stop.claim_adapter(alias);
+    // A free instance lock permits replacing a leftover Wintun. Remove it
+    // before DNS/path snapshots so stale addresses/routes cannot select it as
+    // the external path. A live driver session outside the mutex is preserved.
+    ws::reclaim_adapter(alias, stop_event);
     // The startup lookup always precedes Wintun. Preferred-default mode pins
     // this endpoint for the whole run; ordinary mode resolves each new stream.
     const auto outbound = [&] {
@@ -139,6 +146,9 @@ int run_application(int argc, char** argv) {
     ws::Metrics stats;
     bool interrupted = false;
     {
+        // Recheck after DNS/path discovery: WintunCreateAdapter can rename a
+        // colliding interface, so do not blindly create over a new arrival.
+        ws::reclaim_adapter(alias, stop_event);
         ws::Adapter adapter(options.proxy, proxy, options.adapter, stop_event);
         stop.check();
         ws::Routes routes(adapter, outbound);

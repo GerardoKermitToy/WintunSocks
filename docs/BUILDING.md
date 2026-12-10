@@ -212,6 +212,19 @@ python -I tests/local_proxy_tests.py
 Additional live suites:
 
 ```powershell
+python -I -W error::SyntaxWarning .\tests\adapter_reuse.py
+```
+
+This loopback-only suite checks automatic replacement of idle IPv4/dual-stack
+and disabled same-name Wintun devices, removal of stale addresses/host routes,
+real TCP/UDP reflection, protection of active driver sessions and running
+instances (including cross-EXE duplicates), and preservation of unrelated enabled
+and disabled Wintun devices. It covers both EXEs in Release/Debug by default;
+`--configs`, `--apps` and `--cases` narrow the matrix. Only its own temporary devices and
+documentation-address host routes are changed; no preferred-default fixture or
+remote traffic is used. Artifacts stay under `build/adapter-reuse-*`.
+
+```powershell
 .\tests\adapter_settings.ps1
 ```
 

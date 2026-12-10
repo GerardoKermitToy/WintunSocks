@@ -30,13 +30,13 @@ add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE
 include(cmake/lwip.cmake)
 include(cmake/wintun.cmake)
 add_library(proxy_support STATIC
-  src/common.cpp src/options.cpp src/protocol.cpp src/socks.cpp src/network.cpp src/routes.cpp
+  src/common.cpp src/options.cpp src/protocol.cpp src/socks.cpp src/network.cpp src/adapter_reuse.cpp src/routes.cpp
   src/netbios.cpp src/bindings.cpp src/network_profiles.cpp src/network_changes.cpp src/shutdown.cpp src/socket_notifications.cpp src/resolver.cpp)
 target_include_directories(proxy_support PUBLIC include api)
 # Socket-state IOCP notifications are used on the Windows 11 runtime target.
 target_compile_definitions(proxy_support PUBLIC NTDDI_VERSION=0x0A00000B)
 target_compile_options(proxy_support PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(proxy_support PUBLIC wintun ws2_32 iphlpapi bcrypt ole32 oleaut32 wbemuuid uuid advapi32 user32)
+target_link_libraries(proxy_support PUBLIC wintun ws2_32 iphlpapi bcrypt ole32 oleaut32 wbemuuid uuid advapi32 user32 setupapi cfgmgr32)
 add_library(proxy_core STATIC src/bridge.cpp src/pbuf_queue.cpp src/selftest.cpp)
 target_compile_options(proxy_core PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(proxy_core PUBLIC proxy_support lwip)

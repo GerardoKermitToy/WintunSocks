@@ -13,7 +13,7 @@ if(EXISTS "${DLL}")
   endif()
   # Preserve the complete upstream DLL interface, not just the subset imported
   # by the bridge. No new public capability/check functions are permitted.
-  set(dll_symbols ${symbols} WintunOpenAdapter WintunDeleteDriver WintunGetRunningDriverVersion)
+  set(dll_symbols ${symbols} WintunDeleteDriver WintunGetRunningDriverVersion)
   string(REGEX MATCHALL "[\r\n][ \t]+[0-9]+[ \t]+[0-9A-Fa-f]+[ \t]+[0-9A-Fa-f]+[ \t]+Wintun[A-Za-z]+" exported_symbols "${exports}")
   set(actual_exports)
   foreach(symbol IN LISTS exported_symbols)
@@ -42,7 +42,7 @@ foreach(executable IN ITEMS "${CONSOLE}" "${SILENT}")
     message(FATAL_ERROR "${executable} must import wintun.dll without delay loading:\n${imports}")
   endif()
   # Only the standard allowlisted exports are permitted. In particular, never
-  # add a custom DLL capability marker, global uninstall or open-adapter import.
+  # add a custom DLL capability marker or global driver-uninstall import.
   string(REGEX MATCHALL "[ \t]Wintun[A-Za-z]+" imported_symbols "${imports}")
   foreach(symbol IN LISTS imported_symbols)
     string(STRIP "${symbol}" symbol)

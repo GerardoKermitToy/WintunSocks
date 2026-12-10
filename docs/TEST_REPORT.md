@@ -1,6 +1,6 @@
 # Test report
 
-Checks were performed locally on Windows 11 x64 on 2026-12-07–2026-12-10.
+Checks were performed locally on Windows 11 x64 on 2026-12-07–2026-12-11.
 
 By default, this version requires an **explicit source IP bind**: the Wintun
 IPv4 address and optional IPv6 address have `SkipAsSource=true`.
@@ -11,6 +11,51 @@ proxy, and likewise sets `SkipAsSource=false`. The sections "Mandatory IP bindin
 new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
+
+## Idle same-name Wintun replacement (2026-12-11)
+
+This replaces the historical existing-interface refusal. After acquiring the
+instance mutex, startup can remove an idle same-alias Wintun and create a clean
+temporary adapter. The old GUID, interface index, addresses and routes are not
+preserved. Initial reclamation happens before DNS and outbound-path snapshots.
+The application rechecks the alias immediately before adapter construction as
+well, so a name acquired during DNS/path discovery is not blindly passed to
+Wintun's create-and-rename behavior. The exact
+interface GUID and complete Wintun hardware-ID list select the device; a busy
+driver session and unrelated enabled/disabled devices are preserved. A disabled
+selected device is removed without being enabled. PnP removal is quiet, and
+native failures/reboot requirements remain errors. The DLL binary, original
+Wintun exports and calling conventions are unchanged; the new application
+import is the existing standard `WintunOpenAdapter`.
+
+Release and Debug builds passed all ten configured CTest suites in each
+configuration, including the optional offline `wintun-policy` test. Each unit
+executable passed 24,102 checks, including exact/malformed hardware-ID cases;
+all 11 local fixture-helper tests passed. Elevated offline configuration actions
+also passed for both EXEs in Release/Debug and preserved the complete NetworkList
+snapshot (`build/configuration-20261211-022147-bab4d0cc/`). `wintun-imports` verified both EXEs'
+standard direct imports and the unchanged complete DLL export set.
+
+The serial loopback-only `tests/adapter_reuse.py` fixture passed **349 checks**
+across both EXEs in Release/Debug (artifacts:
+`build/adapter-reuse-20261211-021250-c48e1381/`). Coverage includes
+IPv4/dual-stack enabled and disabled leftovers, stale address/host
+route removal, real TCP/UDP reflection, normal replacement cleanup, an active
+native Wintun session without the application mutex, cross-EXE duplicates under
+the mutex, and offline `--check-config` preservation. Two unrelated Wintun
+fixtures, one enabled and one disabled, retain their identities/settings. PnP
+fixture teardown is awaited explicitly, and fixture DHCP is disabled before
+address snapshots so Windows APIPA assignment cannot masquerade as an
+application mutation. No application data-plane retries were introduced.
+After the final alias recheck was added, both configurations were rebuilt and
+again passed all ten CTest suites; a second serial live pass of idle replacement
+and cross-EXE duplicate scenarios passed **183 checks** across both EXEs and
+configurations (`build/adapter-reuse-20261211-022131-3916a4dd/`). All fixture
+adapters were removed, no test application processes remained, and the root,
+Release and Debug DLL copies had identical SHA-256 hashes.
+
+No preferred-default/system-wide routing fixture, remote traffic, driver/API
+rebuild, certificate-store or signing-policy change is part of these checks.
 
 ## UDP reply handling and extended reassembly (2026-12-10)
 
@@ -328,7 +373,9 @@ acquires a separate global mutex for the ASCII-case-normalized interface alias
 before DNS, profile cleanup or adapter creation. Ownership, not object existence,
 excludes duplicates and remains held until network cleanup, registered callbacks,
 notification-window teardown and event-handle release finish. Existing unowned
-and abandoned mutexes are reusable; the existing-interface refusal still applies.
+and abandoned mutexes are reusable. The existing-interface refusal recorded
+here was later replaced by automatic idle-adapter reclamation (see the
+2026-12-11 entry).
 
 Observers may pre-create manual-reset, unsignaled `Stop` / `Completed` events and
 retain their handles between runs. After acquiring the mutex, the application
