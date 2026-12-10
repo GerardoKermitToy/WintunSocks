@@ -27,10 +27,13 @@ file(READ "${LWIP_ROOT}/src/core/ipv4/ip4.c" ip4)
 replace_once(ip4
   "if (ip4_addr_eq(ip4_current_dest_addr(), netif_ip4_addr(netif)) ||"
   "/* TUN proxy: validated unicast destinations belong to this stack. */\n    if (1 || ip4_addr_eq(ip4_current_dest_addr(), netif_ip4_addr(netif)) ||")
+# Bridge admits only TCP/UDP. Keep ICMP error output, not echo/ND input handlers.
+replace_once(ip4 "        icmp_input(p, inp);" "        pbuf_free(p); /* ICMP input is not admitted by Bridge. */")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip4.c" "${ip4}")
 file(READ "${LWIP_ROOT}/src/core/ipv6/ip6.c" ip6)
 replace_once(ip6 "if (ip6_input_accept(inp)) {"
   "/* TUN proxy: validated unicast destinations belong to this stack. */\n    if (1 || ip6_input_accept(inp)) {")
+replace_once(ip6 "      icmp6_input(p, inp);" "      pbuf_free(p); /* ICMPv6 input is not admitted by Bridge. */")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip6.c" "${ip6}")
 file(READ "${LWIP_ROOT}/src/core/udp.c" udp)
 replace_once(udp "if ((pcb->local_port == dest) &&"
@@ -72,8 +75,8 @@ foreach(family IN ITEMS 4 6)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip${family}_frag.c" "${reassembly}")
 endforeach()
 set(lwip_sources
-  init.c def.c inet_chksum.c ip.c mem.c memp.c netif.c pbuf.c raw.c
-  stats.c sys.c timeouts.c tcp.c tcp_out.c)
+  init.c def.c inet_chksum.c ip.c mem.c memp.c netif.c pbuf.c
+  timeouts.c tcp.c tcp_out.c)
 list(TRANSFORM lwip_sources PREPEND "${LWIP_ROOT}/src/core/")
 add_library(lwip STATIC ${lwip_sources}
   "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip4.c"
@@ -90,4 +93,6 @@ add_library(lwip STATIC ${lwip_sources}
   "${CMAKE_SOURCE_DIR}/port/lwip_port.c")
 target_include_directories(lwip PUBLIC "${CMAKE_SOURCE_DIR}/port" "${LWIP_ROOT}/src/include")
 target_compile_definitions(lwip PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(lwip PRIVATE /Gy /Gw)
+target_link_options(lwip INTERFACE "$<$<CONFIG:Debug>:/OPT:REF;/INCREMENTAL:NO>")
 target_link_libraries(lwip PUBLIC bcrypt)

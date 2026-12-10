@@ -3,7 +3,6 @@
 #include "bridge.hpp"
 #include "selftest.hpp"
 #include "shutdown.hpp"
-#include "diagnostics.h"
 #include "version.h"
 #include <shellapi.h>
 #include <cstdlib>
@@ -233,7 +232,6 @@ int run_application(int argc, char** argv) {
 namespace {
 int run_wide(int argc, wchar_t** argv) noexcept {
     ws::set_logging_enabled(!silent);
-    bridge_set_diagnostics_enabled(!silent);
     if (silent) {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
         _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);

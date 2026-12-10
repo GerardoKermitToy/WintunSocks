@@ -10,6 +10,9 @@
 #define LWIP_IPV6_SEND_ROUTER_SOLICIT 0
 #define LWIP_IPV6_DUP_DETECT_ATTEMPTS 0
 #define LWIP_IPV6_MLD 0
+// Wintun output needs neither link-layer neighbor queues nor TCP ND hints.
+#define LWIP_ND6_QUEUEING 0
+#define LWIP_ND6_TCP_REACHABILITY_HINTS 0
 #define LWIP_IPV6_REASS 1
 // Reassembly bookkeeping contains pointers and does not fit an 8-byte IPv6
 // fragment header on x64. Keep a separate header copy (required by lwIP).
@@ -19,7 +22,7 @@
 #define LWIP_IPV6_NUM_ADDRESSES 1
 #define LWIP_ARP 0
 #define LWIP_ETHERNET 0
-#define LWIP_RAW 1
+#define LWIP_RAW 0
 #define LWIP_UDP 1
 #define LWIP_TCP 1
 #define LWIP_ICMP 1
@@ -50,7 +53,6 @@
 #define TCP_OOSEQ_MAX_BYTES 0
 #define TCP_OOSEQ_MAX_PBUFS 0
 #define TCP_LISTEN_BACKLOG 0
-#define LWIP_TCP_KEEPALIVE 1
 #define LWIP_WND_SCALE 0
 // With MEMP_MEM_MALLOC=1, PCB/segment/pbuf pools allocate from the heap;
 // MEMP_NUM_* and PBUF_POOL_SIZE are not capacity limits and need no overrides.

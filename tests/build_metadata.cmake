@@ -25,6 +25,11 @@ foreach(variant IN ITEMS CONSOLE SILENT)
   if(NOT embedded_pdb STREQUAL pdb_name)
     message(FATAL_ERROR "${executable} must embed only '${pdb_name}', got '${codeview}'")
   endif()
+  file(STRINGS "${executable}" lwip_diagnostics REGEX
+    "lwIP assertion:|Assertion .* failed at line|pbuf_free:|tcp_slowtmr:|nd6_tmr:|third_party[/\\\\]lwip[/\\\\]src[/\\\\]core")
+  if(lwip_diagnostics)
+    message(FATAL_ERROR "${executable} embeds lwIP diagnostics/source paths: ${lwip_diagnostics}")
+  endif()
   execute_process(COMMAND "${LINKER}" /dump /imports "${executable}"
     RESULT_VARIABLE result OUTPUT_VARIABLE imports ERROR_VARIABLE error)
   if(NOT result EQUAL 0)

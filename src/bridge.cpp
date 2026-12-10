@@ -11,12 +11,12 @@
 #undef IP6_STATS
 extern "C" {
 #include "lwip/init.h"
+#include "lwip/ip.h"
 #include "lwip/ip4.h"
 #include "lwip/ip6.h"
 #include "lwip/udp.h"
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
-#include "lwip/raw.h"
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
 }
@@ -135,7 +135,6 @@ struct Bridge::Impl {
     uint64_t next_maintenance = 0;
     netif interface{};
     tcp_pcb* listener = nullptr;
-    raw_pcb* udp_raw = nullptr;
     udp_pcb* udp_listener = nullptr;
     std::vector<std::unique_ptr<TcpFlow>> tcp;
     // Heterogeneous lookup uses the endpoints already in UdpFlow: no duplicate
@@ -180,8 +179,6 @@ Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& o
         listener = tcp_listen_with_backlog_and_err(pcb, 0, &error);
         if (!listener) { tcp_abort(pcb); throw std::runtime_error("lwIP tcp_listen failed"); }
         tcp_arg(listener, this); tcp_accept(listener, accept);
-        udp_raw = raw_new_ip_type(IPADDR_TYPE_ANY, IP_PROTO_UDP);
-        if (!udp_raw) throw std::runtime_error("lwIP raw_new failed");
         udp_listener = udp_new_ip_type(IPADDR_TYPE_ANY);
         if (!udp_listener) throw std::runtime_error("lwIP udp_new failed");
         if (udp_bind(udp_listener, IP_ANY_TYPE, 0) != ERR_OK) throw std::runtime_error("lwIP udp_bind failed");
@@ -189,7 +186,6 @@ Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& o
         udp_recv(udp_listener, udp_receive, this);
     } catch (...) {
         if (udp_listener) udp_remove(udp_listener);
-        if (udp_raw) raw_remove(udp_raw);
         if (listener) tcp_close(listener);
         netif_remove(&interface);
         throw;
@@ -198,7 +194,6 @@ Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& o
 Bridge::Impl::~Impl() {
     tcp.clear(); udp.clear();
     if (listener) tcp_close(listener);
-    if (udp_raw) raw_remove(udp_raw);
     if (udp_listener) udp_remove(udp_listener);
     netif_remove(&interface);
 }
@@ -471,7 +466,7 @@ void Bridge::Impl::reply_udp(UdpFlow& flow, const UdpPacket& packet) {
     const auto checksum = transport_checksum(packet.endpoint, flow.source, 17, bytes);
     write_be16(bytes.data() + 6, checksum ? checksum : 0xffff);
     auto source = ip_address(packet.endpoint), destination = ip_address(flow.source);
-    auto error = raw_sendto_if_src(udp_raw, p, &destination, &interface, &source);
+    const auto error = ip_output_if(p, &source, &destination, UDP_TTL, 0, IP_PROTO_UDP, &interface);
     pbuf_free(p);
     if (error != ERR_OK) ++stats.dropped;
     else { ++stats.udp_down; if (flow.target.ipv6) ++stats.udp6_down; }

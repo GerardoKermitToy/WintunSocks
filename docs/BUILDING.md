@@ -80,6 +80,9 @@ generators receive the equivalent PDB filename directly. Optimized application
 links explicitly select full `/LTCG` and also use
 `/DEBUG:FULL /OPT:REF /OPT:ICF /INCREMENTAL:NO`: matching PDBs are written
 beside the EXEs without disabling reference elimination or identical-code folding.
+The private lwIP library uses `/Gy /Gw`; its Debug consumers also use
+`/OPT:REF /INCREMENTAL:NO` to discard unreferenced lwIP functions/data while
+retaining ordinary debug information and without enabling identical-code folding.
 
 Release deployment requires the matching Microsoft Visual C++ Redistributable
 (v14). Debug uses the development-only debug runtime and is not a redistributable
@@ -225,7 +228,19 @@ zero. Debug builds set `VS_FF_DEBUG`. No Git hash or build timestamp is required
 
 lwIP is pinned by the submodule. `cmake/lwip.cmake` generates private adaptations
 in the build tree without modifying upstream sources. Its exact-match checks
-intentionally reject incompatible upstream revisions. Wintun is directly
-imported, not delay-loaded or resolved through runtime symbol lookup.
+intentionally reject incompatible upstream revisions. Only the explicitly listed
+IP/TCP/UDP sources are built: lwIP applications, socket/netconn APIs, Ethernet,
+ARP, DHCP and DNS are not included. The unused RAW PCB layer is disabled; the
+bridge sends its already checksummed UDP replies through `ip_output_if` instead.
+`stats.c` and `sys.c` are omitted because statistics and the OS layer are disabled.
+The generated IP inputs drop ICMP/ICMPv6 instead of retaining echo/neighbor-input
+handlers: Bridge already admits only unicast TCP/UDP. ICMP error generation,
+checksums, IPv4/IPv6 fragmentation/reassembly and TCP timers remain enabled.
+Neighbor packet queues and TCP reachability hints are disabled for the IP-only
+Wintun interface; ND6 MTU handling remains available for IPv6 output.
+lwIP diagnostics are discarded at compile time in every configuration.
+Assertion conditions still execute and abort on invariant failure, but their
+messages, source paths and the former diagnostic formatter are not compiled in.
+Wintun is directly imported, not delay-loaded or resolved through runtime symbol lookup.
 For data-plane and resource-management details, see [PERFORMANCE.md](PERFORMANCE.md)
 and the architecture invariants in [CLAUDE.md](../CLAUDE.md).

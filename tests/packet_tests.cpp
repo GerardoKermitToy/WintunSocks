@@ -317,6 +317,7 @@ struct TestStack {
     netif interface{};
     udp_pcb* listener = nullptr;
     ws::Bytes payload, original, unreachable;
+    std::vector<ws::Bytes> emitted;
     size_t udp_offset = 0;
     unsigned delivered = 0;
     explicit TestStack(const Check& check) : check(check) {
@@ -324,8 +325,12 @@ struct TestStack {
         ip4_addr_t address4{ws::parse_ipv4("192.0.2.10")}, mask{0xffffffff}, zero{};
         this->check(netif_add(&interface, &address4, &mask, &zero, this, [](netif* iface) -> err_t {
             iface->name[0] = 't'; iface->name[1] = 's'; iface->mtu = 1500;
-            iface->output = [](netif*, pbuf*, const ip4_addr_t*) -> err_t { return ERR_OK; };
-            iface->output_ip6 = [](netif*, pbuf*, const ip6_addr_t*) -> err_t { return ERR_OK; };
+            iface->output = [](netif* iface, pbuf* packet, const ip4_addr_t*) -> err_t {
+                return static_cast<TestStack*>(iface->state)->output(packet);
+            };
+            iface->output_ip6 = [](netif* iface, pbuf* packet, const ip6_addr_t*) -> err_t {
+                return static_cast<TestStack*>(iface->state)->output(packet);
+            };
             return ERR_OK;
         }, ip_input) != nullptr, "create private stack without Windows adapter");
         ip6_addr_t address{}; const auto from = source();
@@ -354,6 +359,12 @@ struct TestStack {
         }, this);
     }
     ~TestStack() { if (listener) udp_remove(listener); netif_remove(&interface); }
+    err_t output(pbuf* packet) {
+        auto& bytes = emitted.emplace_back(packet->tot_len);
+        check(pbuf_copy_partial(packet, bytes.data(), packet->tot_len, 0) == packet->tot_len,
+            "capture complete IP output without a Windows adapter");
+        return ERR_OK;
+    }
     void input(std::span<const uint8_t> bytes) {
         auto* packet = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(bytes.size()), PBUF_RAM);
         check(packet != nullptr, "allocate in-memory IP packet");
@@ -417,6 +428,100 @@ void test_stack_resources(const Check& check, TestStack& stack) {
             check(stack.delivered == before + i + 1 && stack.payload.size() == 16,
                 "all datagrams beyond the former global reassembly quota complete without eviction");
         }
+    }
+}
+void test_stack_output(const Check& check, TestStack& stack) {
+    unsigned evaluated = 0;
+    LWIP_ASSERT("wintun-lwip-assert-string-regression", ++evaluated == 1);
+    LWIP_PLATFORM_DIAG(("wintun-lwip-diagnostic-string-regression %u", ++evaluated));
+    check(evaluated == 1, "lwIP invariant checks remain active but diagnostic arguments are not evaluated");
+    check(!LWIP_RAW && !LWIP_NETCONN && !LWIP_SOCKET && !LWIP_STATS && NO_SYS,
+        "private stack excludes RAW, socket/netconn, statistics and OS layers");
+    check(!LWIP_ND6_QUEUEING && !LWIP_ND6_TCP_REACHABILITY_HINTS && !LWIP_TCP_KEEPALIVE,
+        "IP-only interface excludes neighbor queues/hints and unused configurable keepalive options");
+    const auto old_port = stack.listener->local_port;
+    stack.listener->local_port = source().port;
+    for (const bool ipv6 : {false, true}) {
+        for (const size_t size : {size_t(0), size_t(7), size_t(1452), size_t(1472), size_t(3016),
+                size_t(ipv6 ? 65487 : 65507)}) {
+            const auto original = udp_datagram(ipv6, size);
+            const size_t header = ipv6 ? 40 : 20;
+            const auto local = ipv6 ? source() : ws::Endpoint{ws::parse_ipv4("192.0.2.10"), 12345};
+            const auto remote = ipv6 ? destination() : ws::Endpoint{ws::parse_ipv4("198.51.100.53"), 53};
+            ip_addr_t from{}, to{};
+            if (ipv6) {
+                IP_SET_TYPE_VAL(from, IPADDR_TYPE_V6); IP_SET_TYPE_VAL(to, IPADDR_TYPE_V6);
+                memcpy(ip_2_ip6(&from)->addr, remote.address6.data(), 16);
+                memcpy(ip_2_ip6(&to)->addr, local.address6.data(), 16);
+            } else {
+                ip_addr_set_ip4_u32(&from, remote.address); ip_addr_set_ip4_u32(&to, local.address);
+            }
+            auto* packet = pbuf_alloc(PBUF_IP, static_cast<u16_t>(8 + size), PBUF_RAM);
+            check(packet != nullptr, "allocate UDP reply with IP header headroom");
+            auto udp = std::span(static_cast<uint8_t*>(packet->payload), 8 + size);
+            std::copy(original.begin() + static_cast<ptrdiff_t>(header), original.end(), udp.begin());
+            ws::write_be16(udp.data(), remote.port); ws::write_be16(udp.data() + 2, local.port);
+            ws::write_be16(udp.data() + 6, 0);
+            const auto checksum = ws::transport_checksum(remote, local, 17, udp);
+            ws::write_be16(udp.data() + 6, checksum ? checksum : 0xffff);
+            stack.emitted.clear();
+            check(ip_output_if(packet, &from, &to, UDP_TTL, 0, IP_PROTO_UDP, &stack.interface) == ERR_OK,
+                "send pre-checksummed IPv4/IPv6 UDP directly without a RAW PCB");
+            pbuf_free(packet);
+            check(!stack.emitted.empty() && (stack.emitted.size() > 1) == (header + 8 + size > stack.interface.mtu),
+                "direct IP output fragments only packets exceeding the interface MTU");
+            for (const auto& bytes : stack.emitted) {
+                check(bytes.size() <= stack.interface.mtu && bytes[ipv6 ? 7 : 8] == UDP_TTL,
+                    "UDP output retains the interface MTU and previous TTL/hop limit");
+                const size_t offset = ipv6 ? 8 : 12, width = ipv6 ? 16 : 4;
+                check(std::equal(bytes.begin() + offset, bytes.begin() + offset + width,
+                          original.begin() + offset + width) &&
+                      std::equal(bytes.begin() + offset + width, bytes.begin() + offset + 2 * width,
+                          original.begin() + offset),
+                    "UDP reply preserves the explicit remote source and local destination");
+                if (!ipv6) check(ws::internet_checksum(std::span(bytes).first(20)) == 0,
+                    "direct IPv4 output generates valid header checksums");
+            }
+            const auto delivered = stack.delivered;
+            for (const auto& bytes : stack.emitted) stack.input(bytes);
+            check(stack.delivered == delivered + 1 && stack.payload.size() == size &&
+                  std::equal(stack.payload.begin(), stack.payload.end(), original.begin() + header + 8),
+                "ordinary and fragmented direct UDP output reassembles with exact payload and a valid UDP checksum");
+        }
+    }
+    stack.listener->local_port = old_port;
+}
+void test_stack_icmp(const Check& check, TestStack& stack) {
+    for (const bool ipv6 : {false, true}) {
+        auto bytes = udp_datagram(ipv6, 0);
+        const size_t header = ipv6 ? 40 : 20;
+        bytes[ipv6 ? 6 : 9] = ipv6 ? 58 : 1;
+        auto icmp = std::span(bytes).subspan(header);
+        std::fill(icmp.begin(), icmp.end(), uint8_t(0)); icmp[0] = ipv6 ? 128 : 8;
+        ws::write_be16(icmp.data() + 2, ipv6 ? ws::transport_checksum(source(), destination(), 58, icmp) :
+            ws::internet_checksum(icmp));
+        if (!ipv6) {
+            ws::write_be16(bytes.data() + 10, 0);
+            ws::write_be16(bytes.data() + 10, ws::internet_checksum(std::span(bytes).first(20)));
+        }
+        stack.emitted.clear();
+        const auto delivered = stack.delivered;
+        stack.input(bytes);
+        check(stack.delivered == delivered && stack.emitted.empty(),
+            "private stack drops unsupported ICMP echo input without retaining an echo handler");
+    }
+    auto bytes = udp_datagram(true, 0, true);
+    bytes[42] = 0x80; // Unknown Destination Option: discard and send Parameter Problem.
+    stack.emitted.clear();
+    stack.input(bytes);
+    check(stack.emitted.size() == 1, "ICMPv6 error generation remains enabled after removing ICMP input handlers");
+    if (stack.emitted.size() == 1) {
+        const auto& reply = stack.emitted.front();
+        check(reply.size() >= 48 && reply[6] == 58 && reply[40] == 4 && reply[41] == 2,
+            "invalid IPv6 option still produces an ICMPv6 Parameter Problem");
+        const auto local = source();
+        check(ws::transport_checksum(local, local, 58, std::span(reply).subspan(40)) == 0,
+            "retained ICMPv6 error output has a valid checksum");
     }
 }
 void test_stack_delivery(const Check& check) {
@@ -483,6 +588,8 @@ void test_stack_delivery(const Check& check) {
         check(stack.delivered == before + 1, "private stack delivers UDP after more than 16 extension headers");
     }
     test_stack_resources(check, stack);
+    test_stack_output(check, stack);
+    test_stack_icmp(check, stack);
 }
 }
 void test_packet_filter(const Check& check) {
