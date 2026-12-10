@@ -592,6 +592,78 @@ void test_stack_delivery(const Check& check) {
     test_stack_icmp(check, stack);
 }
 }
+// UDP-only entry point: the bridge regressions do not run TCP admission,
+// resource, connection or byte-stream tests from this translation unit.
+void test_udp_reassembly(const Check& check) {
+    TestStack stack(check);
+    for (const size_t header : {size_t(24), size_t(60)}) {
+        for (const bool copied_options : {false, true}) {
+            for (const bool reversed : {false, true}) {
+                const auto base = udp_datagram(false, 24);
+                ws::Bytes first(base.begin(), base.begin() + 20);
+                first.resize(header, 1); first[0] = static_cast<uint8_t>(0x40 | (header / 4));
+                if (copied_options) { first[20] = 0x94; first[21] = 4; first[22] = first[23] = 0; }
+                first.insert(first.end(), base.begin() + 20, base.begin() + 36);
+                ws::Bytes last(base.begin(), base.begin() + 20);
+                if (copied_options) {
+                    last[0] = 0x46;
+                    last.insert(last.end(), {0x94, 4, 0, 0}); // copied Router Alert
+                }
+                last.insert(last.end(), base.begin() + 36, base.end());
+                ws::write_be16(first.data() + 6, 0x2000); ws::write_be16(last.data() + 6, 2);
+                for (auto* part : {&first, &last}) {
+                    ws::write_be16(part->data() + 2, static_cast<uint16_t>(part->size()));
+                    ws::write_be16(part->data() + 10, 0);
+                    ws::write_be16(part->data() + 10, ws::internet_checksum(std::span(*part).first(size_t((*part)[0] & 15) * 4)));
+                }
+                const auto before = stack.delivered;
+                stack.input(reversed ? last : first); stack.input(reversed ? first : last);
+                check(stack.delivered == before + 1 && stack.payload.size() == 24,
+                    "IPv4 UDP options reassemble with variable IHL and either fragment arrival order");
+                check(stack.udp_offset == header && ws::internet_checksum(std::span(stack.original).first(header)) == 0,
+                    "reassembled IPv4 UDP retains the first header length and valid header checksum");
+                check(std::equal(stack.original.begin() + 20, stack.original.begin() + header, first.begin() + 20),
+                    "reassembled IPv4 UDP preserves every byte of the first fragment's options");
+                check(std::equal(stack.payload.begin(), stack.payload.end(), base.begin() + 28),
+                    "IPv4 option stripping preserves the full UDP payload");
+                check_icmp_reply(check, stack.original, stack.udp_offset, stack.unreachable);
+            }
+        }
+    }
+    for (const bool hop_options : {false, true}) {
+        for (const bool destination_options : {false, true}) {
+            for (const bool reversed : {false, true}) {
+                const auto bytes = datagram(0xb000 + stack.delivered, 17, hop_options, destination_options);
+                const auto before = stack.delivered;
+                ws::Ipv6PacketFilter filter;
+                for (const auto* packet : {reversed ? &bytes.last : &bytes.first, reversed ? &bytes.first : &bytes.last}) {
+                    const auto result = filter.inspect(*packet, 0);
+                    if (result.accepted) stack.input(*packet);
+                    for (const auto& pending : result.pending) stack.input(pending);
+                }
+                check(stack.delivered == before + 1 && stack.payload.size() == 16,
+                    "fragmented IPv6 UDP reassembles with Hop-by-Hop and Destination Options in either order of arrival");
+                check(stack.udp_offset == 40 + (hop_options ? 8 : 0) + (destination_options ? 8 : 0),
+                    "rebuilt IPv6 UDP chain removes only the Fragment header");
+                for (size_t i = 0; i < stack.payload.size(); ++i)
+                    check(stack.payload[i] == i + 8, "IPv6 UDP extension-chain reassembly preserves payload bytes");
+                check_icmp_reply(check, stack.original, stack.udp_offset, stack.unreachable);
+                stack.input(bytes.atomic);
+                check(stack.delivered == before + 2, "atomic IPv6 UDP with extension headers is unchanged");
+            }
+        }
+    }
+    // A Hop-by-Hop after Fragment is still misplaced, both with and without an
+    // original Hop-by-Hop before Fragment. Exercise the stack guard directly.
+    for (const bool prefix : {false, true}) {
+        auto bytes = datagram(0xc000 + stack.delivered, 17, prefix, true);
+        const size_t frag = prefix ? 48 : 40;
+        bytes.first[frag] = bytes.last[frag] = bytes.atomic[frag] = 0;
+        const auto before = stack.delivered;
+        stack.input(bytes.first); stack.input(bytes.last); stack.input(bytes.atomic);
+        check(stack.delivered == before, "IPv6 UDP still rejects misplaced or repeated Hop-by-Hop after Fragment");
+    }
+}
 void test_packet_filter(const Check& check) {
     test_admission(check);
     test_rejections(check);

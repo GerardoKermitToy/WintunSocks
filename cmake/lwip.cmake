@@ -29,11 +29,35 @@ replace_once(ip4
   "/* TUN proxy: validated unicast destinations belong to this stack. */\n    if (1 || ip4_addr_eq(ip4_current_dest_addr(), netif_ip4_addr(netif)) ||")
 # Bridge admits only TCP/UDP. Keep ICMP error output, not echo/ND input handlers.
 replace_once(ip4 "        icmp_input(p, inp);" "        pbuf_free(p); /* ICMP input is not admitted by Bridge. */")
+# Reassembly may return the first fragment, whose options/header length can
+# differ from the fragment that completed the datagram.
+replace_once(ip4
+  "    iphdr = (const struct ip_hdr *)p->payload;\n#else /* IP_REASSEMBLY == 0"
+  "    iphdr = (const struct ip_hdr *)p->payload;\n    iphdr_hlen = IPH_HL_BYTES(iphdr);\n#else /* IP_REASSEMBLY == 0")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip4.c" "${ip4}")
 file(READ "${LWIP_ROOT}/src/core/ipv6/ip6.c" ip6)
 replace_once(ip6 "if (ip6_input_accept(inp)) {"
   "/* TUN proxy: validated unicast destinations belong to this stack. */\n    if (1 || ip6_input_accept(inp)) {")
 replace_once(ip6 "      icmp6_input(p, inp);" "      pbuf_free(p); /* ICMPv6 input is not admitted by Bridge. */")
+# Resume at the extension-loop head after reassembly. The rebuilt chain starts
+# at the base header; its original first Hop-by-Hop is not a repeated option.
+# The normal post-option guard still rejects every misplaced Hop-by-Hop.
+replace_once(ip6
+  "        pbuf_remove_header(p, IP6_HLEN);\n\n#else /* LWIP_IPV6_REASS */"
+  "        pbuf_remove_header(p, IP6_HLEN);\n        continue; /* restart the rebuilt extension chain */\n\n#else /* LWIP_IPV6_REASS */")
+# Reassembly removes Fragment; reject a misplaced Hop-by-Hop following it
+# beforehand, so it cannot appear to be the first option in the rebuilt chain.
+replace_once(ip6 [=[      hlen_tot = (u16_t)(hlen_tot + hlen);
+
+      /* check payload length is multiple of 8 octets when mbit is set */]=] [=[      if (*nexth == IP6_NEXTH_HOPBYHOP) {
+        icmp6_param_problem(p, ICMP6_PP_HEADER, nexth);
+        pbuf_free(p);
+        IP6_STATS_INC(ip6.drop);
+        goto ip6_input_cleanup;
+      }
+      hlen_tot = (u16_t)(hlen_tot + hlen);
+
+      /* check payload length is multiple of 8 octets when mbit is set */]=])
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip6.c" "${ip6}")
 file(READ "${LWIP_ROOT}/src/core/udp.c" udp)
 replace_once(udp "if ((pcb->local_port == dest) &&"
@@ -69,6 +93,40 @@ foreach(family IN ITEMS 4 6)
     "${counter} = (u16_t)(${counter} - pbufs_freed);"
     "${counter} -= pbufs_freed;")
   if(family EQUAL 4)
+    # Preserve the first fragment's options in place (the helper overwrites only
+    # the base 20 bytes). Every tail can have a different IHL: store it before
+    # overwriting the header and strip exactly that many bytes when chaining.
+    replace_once(reassembly
+      "  PACK_STRUCT_FIELD(u16_t end);\n} PACK_STRUCT_STRUCT;"
+      "  PACK_STRUCT_FIELD(u16_t end);\n  PACK_STRUCT_FLD_8(u8_t header_len);\n} PACK_STRUCT_STRUCT;")
+    replace_once(reassembly
+      "  iprh->start = offset;"
+      "  iprh->header_len = hlen;\n  iprh->start = offset;")
+    replace_once(reassembly [=[  if (IPH_HL_BYTES(fraghdr) != IP_HLEN) {
+    LWIP_DEBUGF(IP_REASS_DEBUG, ("ip4_reass: IP options currently not supported!\n"));
+    IPFRAG_STATS_INC(ip_frag.err);
+    goto nullreturn;
+  }
+
+]=] "")
+    replace_once(reassembly
+      "  if (hlen > len) {\n    /* invalid datagram */\n    goto nullreturn;"
+      "  if (hlen < IP_HLEN || hlen > p->len || hlen > len) {\n    /* invalid datagram */\n    goto nullreturn;")
+    replace_once(reassembly
+      "  is_last = (IPH_OFFSET(fraghdr) & PP_NTOHS(IP_MF)) == 0;"
+      "  if (offset == 0 && (u32_t)ipr->datagram_len + hlen > 0xffff) {\n    goto nullreturn_ipr;\n  }\n  is_last = (IPH_OFFSET(fraghdr) & PP_NTOHS(IP_MF)) == 0;")
+    replace_once(reassembly
+      "(datagram_len > (0xFFFF - IP_HLEN))"
+      "(datagram_len > (0xFFFF - IPH_HL_BYTES(&ipr->iphdr)))")
+    replace_once(reassembly
+      "    u16_t datagram_len = (u16_t)(ipr->datagram_len + IP_HLEN);"
+      "    u16_t datagram_len = (u16_t)(ipr->datagram_len + IPH_HL_BYTES(&ipr->iphdr));")
+    replace_once(reassembly
+      "inet_chksum(fraghdr, IP_HLEN)"
+      "inet_chksum(fraghdr, IPH_HL_BYTES(fraghdr))")
+    replace_once(reassembly
+      "      pbuf_remove_header(r, IP_HLEN);"
+      "      pbuf_remove_header(r, iprh->header_len);")
     replace_once(reassembly "pbufct=%d, clen=%d, MAX=%d" "pbufct=%zu, clen=%d, MAX=%d")
     replace_once(reassembly "ip_reass_pbufcount: %d out" "ip_reass_pbufcount: %zu out")
   endif()

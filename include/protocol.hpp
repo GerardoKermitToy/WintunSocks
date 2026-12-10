@@ -61,8 +61,14 @@ struct SocksBoundAddress {
 };
 // Parse only: never perform DNS from a protocol/event-loop callback.
 SocksBoundAddress socks_bound_address(std::span<const uint8_t> reply, Endpoint proxy);
+constexpr size_t socks_udp_payload_limit(bool ipv6) { return 65507 - (ipv6 ? 22 : 10); }
 size_t socks_udp_header(Endpoint destination, size_t payload_size, std::span<uint8_t> output);
 Bytes socks_udp_packet(Endpoint destination, std::span<const uint8_t> payload);
-struct UdpPacket { Endpoint endpoint; std::span<const uint8_t> payload; };
+struct UdpPacket {
+    Endpoint endpoint; // port is set even when host needs asynchronous resolution
+    std::span<const uint8_t> payload;
+    std::string_view host; // views the input; numeric ATYP=3 addresses are decoded immediately
+};
+// Parse only: a nonempty host must be resolved without blocking the event loop.
 std::optional<UdpPacket> parse_socks_udp(std::span<const uint8_t> packet);
 }

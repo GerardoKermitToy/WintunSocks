@@ -117,6 +117,23 @@ import tables, and `app-version` uses Windows PowerShell to inspect their versio
 resources without starting either application. `app-build-metadata` verifies
 application PDBs, filename-only CodeView references and DLL runtime imports.
 The resolver tests inject native calls rather than performing real DNS queries.
+The `udp` suite runs the production bridge with an in-memory adapter and a
+loopback SOCKS5 UDP ASSOCIATE relay. Reply-name resolution is injected: there is
+no external DNS, remote traffic, Wintun adapter, route mutation or TCP data-plane
+test in this suite. It covers remote source-port/address changes, relay isolation,
+nonfatal oversized datagrams, ATYP=3 responses, queues/readiness and UDP
+reassembly with IPv4 options and IPv6 Hop-by-Hop/Destination Options.
+
+To build and run only these UDP regressions:
+
+```powershell
+cmake --build --preset release --target udp-tests --parallel
+```
+
+```powershell
+ctest --preset release -R '^udp$'
+```
+
 The options tests inject INI contents and verify merging, profiles, credentials,
 validation and legacy CLI behavior without file discovery or network traffic.
 With `-DWINTUN_SOURCE_DIR=C:/wintun_src`, the additional `wintun-policy` suite

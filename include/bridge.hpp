@@ -13,7 +13,8 @@ class Bridge {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
-    Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network = nullptr);
+    Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop,
+        HANDLE network = nullptr, ResolverApi resolver_api = {});
     ~Bridge();
     Bridge(const Bridge&) = delete;
     Bridge& operator=(const Bridge&) = delete;

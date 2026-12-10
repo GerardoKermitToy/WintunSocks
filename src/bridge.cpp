@@ -23,6 +23,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
 #include <unordered_set>
 
 namespace ws {
@@ -80,6 +81,11 @@ struct Bridge::Impl {
         SocksStream control;
         SocketNotifications::Registration socket;
         DatagramQueue pending;
+        struct DomainReply {
+            std::unique_ptr<Resolver::Request> resolution;
+            Bytes payload; // never retain views into the shared receive buffer
+        };
+        std::deque<DomainReply> replies;
         Bytes unreachable; // bounded by the ICMP/IP wire format, not a memory quota
         bool connected = false, dead = false, readable = false;
         uint64_t activity = now_ms();
@@ -144,7 +150,7 @@ struct Bridge::Impl {
     IcmpRateLimiter icmp_limit;
     Metrics stats;
     std::string fatal;
-    Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network);
+    Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network, ResolverApi resolver_api);
     ~Impl();
     static err_t output(netif* iface, pbuf* packet, const ip4_addr_t*);
     static err_t output6(netif* iface, pbuf* packet, const ip6_addr_t*);
@@ -157,8 +163,8 @@ struct Bridge::Impl {
     void udp_service(UdpFlow& flow, short control_events, short socket_events);
     void step();
 };
-Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network)
-    : adapter(adapter), proxy(proxy), outbound(outbound), notifications(adapter.read_event(), stop, {}, network) {
+Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network, ResolverApi resolver_api)
+    : adapter(adapter), proxy(proxy), outbound(outbound), notifications(adapter.read_event(), stop, resolver_api, network) {
     lwip_init();
     ip4_addr_t address{adapter.address}, mask{htonl(prefix_mask(Adapter::ipv4_prefix_length))}, gateway{};
     if (!netif_add(&interface, &address, &mask, &gateway, this, [](netif* iface) -> err_t {
@@ -400,6 +406,16 @@ void Bridge::Impl::queue_udp(Endpoint source, Endpoint target, std::span<const u
     const auto checksum = read_be16(bytes.data() + 6);
     if (!source.port || !target.port || (source.ipv6 && !checksum) ||
         (checksum && transport_checksum(source, target, 17, bytes))) { ++stats.dropped; return; }
+    // A local format/size rejection belongs to this datagram, never to an
+    // existing association (or its pending queue and last accepted ICMP quote).
+    const auto payload = bytes.subspan(8);
+    const auto limit = socks_udp_payload_limit(target.ipv6);
+    if (payload.size() > limit) {
+        ++stats.dropped;
+        if (logging_enabled()) log("UDP drop " + source.str() + " -> " + target.str() + ": payload " +
+            std::to_string(payload.size()) + " bytes exceeds SOCKS5 limit " + std::to_string(limit) + " bytes");
+        return;
+    }
     if (!network_available) {
         ++stats.dropped;
         send_udp_error(udp_port_unreachable(ip_header, bytes));
@@ -418,9 +434,7 @@ void Bridge::Impl::queue_udp(Endpoint source, Endpoint target, std::span<const u
         if (flow->connected && flow->pending.empty()) {
             // Reuse one wire buffer across associations. A contiguous send is
             // cheaper than Winsock's scatter/gather path for small UDP packets.
-            const auto payload = bytes.subspan(8);
             const size_t header = target.ipv6 ? 22 : 10;
-            if (payload.size() > 65507 - header) throw std::runtime_error("UDP payload exceeds SOCKS5/IPv4 datagram limit");
             udp_send_buffer.resize(header + payload.size());
             socks_udp_header(target, payload.size(), udp_send_buffer);
             std::copy(payload.begin(), payload.end(), udp_send_buffer.begin() + static_cast<ptrdiff_t>(header));
@@ -432,7 +446,7 @@ void Bridge::Impl::queue_udp(Endpoint source, Endpoint target, std::span<const u
             }
             if (!would_block()) socket_fail("send(UDP relay)");
         }
-        flow->pending.push_back(socks_udp_packet(target, bytes.subspan(8)));
+        flow->pending.push_back(socks_udp_packet(target, payload));
         flow->control.activate();
     } catch (const std::exception& e) {
         ++stats.dropped;
@@ -455,6 +469,14 @@ void Bridge::Impl::fail_udp(UdpFlow& flow, std::string_view why) {
     send_udp_error(flow.unreachable);
 }
 void Bridge::Impl::reply_udp(UdpFlow& flow, const UdpPacket& packet) {
+    // The connected Winsock socket filters the relay, not the remote
+    // sender encoded by SOCKS5. Servers may reply from a different port/address.
+    // A TUN reply still needs a representable unicast source of the local family.
+    const auto host = ntohl(packet.endpoint.address);
+    if (packet.endpoint.ipv6 != flow.source.ipv6 || !packet.endpoint.port ||
+        (packet.endpoint.ipv6 ? !proxyable_ipv6(packet.endpoint.address6) || packet.endpoint.address6 == flow.source.address6 :
+            host < 0x01000000 || (host >> 24) == 127 || host >= 0xe0000000 || packet.endpoint.address == flow.source.address) ||
+        packet.payload.size() > (flow.source.ipv6 ? 65487u : 65507u)) { ++stats.dropped; return; }
     const auto size = 8 + packet.payload.size();
     auto* p = pbuf_alloc(PBUF_IP, static_cast<u16_t>(size), PBUF_RAM);
     if (!p) { ++stats.dropped; return; }
@@ -505,6 +527,22 @@ void Bridge::Impl::udp_service(UdpFlow& flow, short control_events, short socket
             flow.pending.pop_front(); ++stats.udp_up; if (flow.target.ipv6) ++stats.udp6_up; flow.activity = now_ms();
         }
         if (!flow.pending.empty() && !send_blocked) { work_remaining = true; flow.control.activate(); }
+        // Pending ATYP=3 replies own their payloads. Poll only on this event-loop
+        // thread; DNS errors/timeouts drop the individual reply, not the relay.
+        int resolved = 0;
+        while (resolved < 16 && !flow.replies.empty()) {
+            auto& reply = flow.replies.front();
+            try {
+                const auto address = reply.resolution->poll();
+                if (!address) break;
+                reply_udp(flow, UdpPacket{*address, reply.payload, {}});
+            } catch (const std::exception& e) {
+                ++stats.dropped;
+                if (logging_enabled()) log("UDP reply resolution: " + std::string(e.what()));
+            }
+            flow.replies.pop_front(); ++resolved;
+        }
+        if (resolved == 16 && !flow.replies.empty()) { work_remaining = true; flow.control.activate(); }
         if (socket_events & (POLLRDNORM | POLLERR | POLLHUP)) flow.readable = true;
         if (!flow.readable) return;
         for (int i = 0; i < 16; ++i) {
@@ -512,8 +550,21 @@ void Bridge::Impl::udp_service(UdpFlow& flow, short control_events, short socket
             int n = recv(flow.socket.get(), reinterpret_cast<char*>(bytes.data()), static_cast<int>(bytes.size()), 0);
             if (n == SOCKET_ERROR) { if (would_block()) { flow.readable = false; break; } socket_fail("recv(UDP relay)"); }
             auto packet = parse_socks_udp(std::span(bytes.data(), static_cast<size_t>(n)));
-            if (!packet || packet->endpoint != flow.target) { ++stats.dropped; continue; }
-            reply_udp(flow, *packet); flow.activity = now_ms();
+            if (!packet) { ++stats.dropped; continue; }
+            if (!packet->host.empty()) {
+                try {
+                    UdpFlow::DomainReply reply;
+                    reply.payload.assign(packet->payload.begin(), packet->payload.end());
+                    reply.resolution = notifications.resolver().start(packet->host, packet->endpoint.port,
+                        now_ms() + 15000, flow.source.ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM);
+                    flow.replies.push_back(std::move(reply));
+                    flow.control.activate();
+                } catch (const std::exception& e) {
+                    ++stats.dropped;
+                    if (logging_enabled()) log("UDP reply resolution: " + std::string(e.what()));
+                }
+            } else reply_udp(flow, *packet);
+            flow.activity = now_ms();
         }
         // Keep draining readiness across fairness batches until recv actually
         // reports EWOULDBLOCK. The batch is never a packet-count quota.
@@ -583,8 +634,8 @@ void Bridge::Impl::step() {
     work_remaining = work_remaining || stats.packets_in != received_before || stats.packets_out != sent_before;
     if (!fatal.empty()) throw std::runtime_error(fatal);
 }
-Bridge::Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network)
-    : impl_(std::make_unique<Impl>(adapter, proxy, outbound, stop, network)) {}
+Bridge::Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network, ResolverApi resolver_api)
+    : impl_(std::make_unique<Impl>(adapter, proxy, outbound, stop, network, resolver_api)) {}
 Bridge::~Bridge() = default;
 bool Bridge::take_network_change() { return impl_->notifications.take_network_change(); }
 bool Bridge::set_outbound(const std::optional<Outbound>& outbound) {

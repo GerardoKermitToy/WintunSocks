@@ -267,7 +267,7 @@ SocksBoundAddress socks_bound_address(std::span<const uint8_t> reply, Endpoint p
 size_t socks_udp_header(Endpoint destination, size_t payload_size, std::span<uint8_t> output) {
     const size_t header = destination.ipv6 ? 22 : 10;
     // Keep the conservative IPv4-compatible bound for either transport family.
-    if (payload_size > 65507 - header) throw std::runtime_error("UDP payload exceeds SOCKS5/IPv4 datagram limit");
+    if (payload_size > socks_udp_payload_limit(destination.ipv6)) throw std::runtime_error("UDP payload exceeds SOCKS5/IPv4 datagram limit");
     if (output.size() < header) throw std::runtime_error("SOCKS5 UDP header buffer is too small");
     std::fill_n(output.begin(), header, uint8_t{0});
     output[3] = destination.ipv6 ? 4 : 1;
@@ -287,15 +287,27 @@ Bytes socks_udp_packet(Endpoint destination, std::span<const uint8_t> payload) {
 std::optional<UdpPacket> parse_socks_udp(std::span<const uint8_t> packet) {
     // RFC 1928: RSV=0, FRAG=0. SOCKS-level fragments are deliberately unsupported.
     if (packet.size() < 4 || packet[0] || packet[1] || packet[2]) return std::nullopt;
-    const size_t header = packet[3] == 1 ? 10 : packet[3] == 4 ? 22 : 0;
+    const size_t header = packet[3] == 1 ? 10 : packet[3] == 4 ? 22 :
+        packet[3] == 3 && packet.size() >= 5 && packet[4] ? 7 + size_t(packet[4]) : 0;
     if (!header || packet.size() < header) return std::nullopt;
     Endpoint endpoint;
-    if (packet[3] == 4) {
+    std::string_view host;
+    if (packet[3] == 3) {
+        host = {reinterpret_cast<const char*>(packet.data() + 5), packet[4]};
+        if (host.find('\0') != host.npos) return std::nullopt;
+        // InetPton never performs DNS. A SOCKS domain is at most 255 bytes.
+        std::array<char, 256> text{};
+        std::copy(host.begin(), host.end(), text.begin());
+        if (InetPtonA(AF_INET, text.data(), &endpoint.address) == 1) host = {};
+        else if (InetPtonA(AF_INET6, text.data(), endpoint.address6.data()) == 1) {
+            endpoint.ipv6 = true; host = {};
+        }
+    } else if (packet[3] == 4) {
         endpoint.ipv6 = true;
         memcpy(endpoint.address6.data(), packet.data() + 4, 16);
     } else memcpy(&endpoint.address, packet.data() + 4, 4);
     endpoint.port = read_be16(packet.data() + header - 2);
     if (!endpoint.port) return std::nullopt;
-    return UdpPacket{endpoint, packet.subspan(header)};
+    return UdpPacket{endpoint, packet.subspan(header), host};
 }
 }

@@ -12,6 +12,76 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
+## UDP reply handling and extended reassembly (2026-12-10)
+
+Five reproduced UDP problems are addressed together:
+
+- The connected relay socket still filters the outer sender, but the remote
+  source encoded inside a SOCKS5 UDP reply may have a different port/address
+  from the initial target. The bridge preserves that actual source in its IP/UDP
+  reply and checksum, rejects incompatible address families/non-unicast sources,
+  and enforces the local IP wire-size limit.
+- A local UDP payload above the conservative SOCKS wire limit (65,497 bytes for
+  IPv4 destinations, 65,485 for IPv6) is dropped before association lookup/creation.
+  It neither retires a ready/pending association nor clears queued traffic,
+  changes the last accepted ICMP quote, or emits a misleading Port Unreachable.
+  The console application logs each such drop with source/destination endpoints,
+  the UDP payload size and the applicable SOCKS limit. The console-free build
+  suppresses this diagnostic through the existing logging switch.
+- UDP ATYP=3 headers are parsed, including numeric IPv4/IPv6 strings without DNS.
+  Real names use cancellable overlapped SOCK_DGRAM resolution in the local
+  family's address space with a 15-second deadline. Pending replies own their
+  payloads, completion is consumed on the event-loop thread, and DNS failure
+  drops only the affected reply. No blocking resolver or direct-target fallback
+  was added.
+- Generated IPv4 reassembly now retains the first fragment's IP options and
+  tracks each fragment's IHL independently. The rebuilt total length/checksum
+  and transport offset use the first header, even when another fragment
+  completes the datagram. The IPv4 length bound includes that header.
+- Generated IPv6 input restarts extension parsing at the rebuilt chain head
+  after reassembly. A valid Hop-by-Hop before Fragment is retained; Hop-by-Hop
+  following Fragment or another extension is still rejected. The historical
+  limitation recorded in "Host prefixes and IPv6 fragments" is fixed here.
+
+The permanent CTest `udp` target compiles the production bridge with a memory-only
+adapter and a loopback SOCKS5 UDP ASSOCIATE relay. It uses injected DNS, sends no
+remote traffic, creates no Windows adapter, changes no route and runs no TCP
+admission/connection/data-plane tests. Its UDP cases include:
+
+- changed remote source ports/addresses, a different outer relay, opposite-family
+  replies, a 40-reply readiness burst and a 48-packet queued burst;
+- oversize rejection during a pending handshake and an established association,
+  initial oversize rejection, the largest accepted datagram, and preservation of
+  the last accepted ICMP quote on a later real association failure;
+- console diagnostics for oversized IPv4/IPv6 datagrams, exact message contents,
+  silent-mode suppression, unchanged drop counters and continued UDP exchange;
+- ATYP=3 parsing, truncation/NUL/empty-domain rejection, delayed completion while
+  the shared receive buffer is reused, failed/cancelled resolution and draining
+  40 completed domain replies across fairness batches;
+- empty datagrams and malformed relay headers without association retirement;
+- IPv4 options up to the 60-byte maximum header, copied options on later
+  fragments, different first/tail IHLs and both fragment arrival orders;
+- IPv6 Hop-by-Hop before Fragment, Destination Options after Fragment, both
+  arrival orders, atomic fragments and rejection of misplaced/repeated
+  Hop-by-Hop. Reassembled UDP payloads/checksums and ICMP quotes are checked.
+
+The first UDP regression run failed on the negative IPv6 Hop-by-Hop case:
+restarting the rebuilt chain alone could make a Hop-by-Hop originally following
+Fragment appear to be the first option. The final adaptation explicitly rejects
+that transition before reassembly; the negative case remains in the suite.
+
+Both application variants and all C++ test executables built in Release and
+Debug without compiler warnings. The final selected CTest runs passed **4/4 in
+each configuration**: `udp`, `app-build-metadata`, `app-version` and
+`wintun-imports`. After adding console drop diagnostics and their suppression
+checks, the final runs took Release 7.91 s and Debug 8.72 s; the UDP suite itself
+took 7.05 s and 7.77 s respectively. `git diff --check` passed. Suites containing TCP
+checks were deliberately not executed; this is not a full CTest run.
+
+No lwIP submodule, Wintun DLL/driver, certificate store, system adapter or route
+was modified. New fragments fed to the bridge are at most 1500 bytes. Live Wintun
+verification and comparative performance measurements are not part of this fix.
+
 ## Concurrent low-priority instances and idle CPU (2026-12-10)
 
 The supplied console-free process dump showed an interface metric of
