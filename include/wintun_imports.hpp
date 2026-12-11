@@ -4,7 +4,6 @@
 // Keep the upstream function types and calling convention without changing its header.
 extern "C" {
 __declspec(dllimport) WINTUN_CREATE_ADAPTER_FUNC WintunCreateAdapter;
-__declspec(dllimport) WINTUN_OPEN_ADAPTER_FUNC WintunOpenAdapter;
 __declspec(dllimport) WINTUN_CLOSE_ADAPTER_FUNC WintunCloseAdapter;
 __declspec(dllimport) WINTUN_GET_ADAPTER_LUID_FUNC WintunGetAdapterLUID;
 __declspec(dllimport) WINTUN_START_SESSION_FUNC WintunStartSession;

@@ -1,11 +1,13 @@
 #pragma once
-#include "common.hpp"
+#include "wintun_imports.hpp"
 
 namespace ws {
-// Validate the complete REG_MULTI_SZ, accepting only an exact Wintun hardware ID.
-bool wintun_hardware_ids(std::span<const wchar_t> ids);
-// Requires ownership of Global\WintunSocks.Instance.<lowercase-alias>.
-// Remove only an idle Wintun with this exact interface identity, before DNS and
-// routing snapshots. The normal Adapter lifecycle then creates a clean device.
-void reclaim_adapter(std::string_view alias, HANDLE stop = nullptr);
+void remove_adapter_by_name(LPCWSTR name);
+struct AdapterCreateApi {
+    WINTUN_CREATE_ADAPTER_FUNC* create = WintunCreateAdapter;
+    void (*remove)(LPCWSTR) = remove_adapter_by_name;
+};
+// Create first. On failure, remove the same-name Wintun and create again.
+// The caller holds the per-alias instance mutex. No preflight checks or timers.
+WINTUN_ADAPTER_HANDLE create_adapter(LPCWSTR name, AdapterCreateApi api = {});
 }

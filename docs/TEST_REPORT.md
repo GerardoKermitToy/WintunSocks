@@ -12,7 +12,95 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
-## Idle same-name Wintun replacement (2026-12-11)
+## Wintun interface readiness wait (2026-12-11)
+
+The external Wintun API's `WaitForInterface` now waits up to **60,000 ms** instead
+of 15,000 ms for its device-interface query event. This changes the maximum wait,
+not the time spent waiting when the interface becomes ready earlier. The
+ownership patch includes the same change and reproduces the external API source
+exactly from the pinned upstream revision. Other waits and timeouts are unchanged.
+
+The x64 SYS/CAT/DLL were rebuilt and signed with the requested certificate and
+timestamp, retaining version **0.14.2** and SYS `/INTEGRITYCHECK`. Offline checks
+confirmed `FORCE_INTEGRITY`, valid `/pa` signatures, catalogue membership,
+byte-identical embedded SYS/INF/CAT and all **14 original export names/ordinals**.
+The local certificate chain still fails `/kp`; no signing-policy or trust-store
+change was made. Reports: `build/wintun-owned/verification-interface-wait-60s/`.
+Clean Release and Debug application/test rebuilds passed **10/10 CTest suites**
+each (17.66 s and 18.82 s), including **603 Wintun policy checks** per
+configuration; all eleven offline fixture-helper tests also passed. The root,
+source-output, build-output and Release/Debug DLL copies have identical hashes.
+The signed DLL SHA-256 is
+`54C4BD2D75D03FEEF34FE91BDFDA18C4E88A41EB084A99C5D31D3DACCC593ED4`.
+No rebuilt driver was installed or loaded and no live adapter/route tests were run.
+
+## Create-first adapter setup (2026-12-11)
+
+This supersedes the GUID/hardware-ID/session preflight in the historical idle
+replacement section. Startup now calls `WintunCreateAdapter` directly; on failure
+it removes the same-name Wintun using the existing PnP name property and calls
+`WintunCreateAdapter` again. There is no application-side device-removal timeout,
+GUID lookup, hardware-ID check or session reservation. A missing old device is
+not an error, and a reported removal failure does not block the second create.
+The per-alias mutex continues to serialize running wintun-socks instances.
+The DLL's normal name-collision handling is unchanged. The DLL binary/API is
+not modified by this application change.
+
+Release and Debug builds passed **10/10 CTest suites** each (17.34 s and
+18.51 s); each unit executable passed **24,125 checks**. The injected cases
+verify immediate success without removal, create/remove/create ordering,
+retrying even after a removal error, and reporting the final native failure.
+All eleven offline local-proxy helper tests passed. A focused elevated ordinary
+launch run passed **16 checks**, including real name-based removal/recreation
+of enabled, disabled and busy devices while unrelated fixtures retained their
+settings (`build/adapter-reuse-20261211-032837-5d294b11/`). The fixture waits for asynchronous PnP teardown only in its cleanup assertions,
+not in production; its unrelated-device fixtures have DHCP/APIPA disabled before
+state snapshots. The fixture releases its own live SW-device create handles
+before asserting permanent removal: Windows can re-enumerate a device while
+such a creator handle is still held. No LocalSystem test is part of verification
+of this final change.
+
+The final full ordinary-launch live matrix passed **395 checks** across both
+EXEs in Release/Debug, including enabled/disabled IPv4/dual-stack name collisions,
+real loopback TCP/UDP, forced create/remove/create on enabled/disabled/busy
+fixtures, offline validation, cross-EXE duplicates, silent output and cleanup.
+Unrelated enabled/disabled fixtures retained their settings. Artifacts:
+`build/adapter-reuse-20261211-034414-9b6666e6/`.
+
+## Startup NetworkList cleanup with an existing alias (2026-12-11)
+
+Stale NetworkList cleanup already preceded the profile-tracking snapshot and
+adapter creation, but a same-name existing interface caused the entire cleanup
+to return early. Those alias-wide early returns are removed: startup checks each
+matching profile's actual NLM connections, removing eligible orphaned profiles
+and their unmanaged signatures even if another same-name interface still exists.
+Active/shared profiles and ambiguous/managed/foreign records remain protected.
+The per-alias mutex still precedes cleanup. Exit-time ownership cleanup is
+unchanged, and no startup timer, polling loop or DLL/API change is introduced.
+
+The new loopback-only `networklist` live case reproduced the defect with the old
+Release console executable: the adapter reached readiness but the eligible exact-
+name fixture profile was still present (`build/networklist-before-fix.log`). The
+fixture gracefully stopped the process and removed its isolated registry records.
+
+Release and Debug rebuilt without compiler warnings/errors and each passed
+**10/10 CTest suites** (22.65 s and 18.53 s). All **11** offline fixture-helper
+tests passed. The root and Release/Debug DLL SHA-256 values remain identical to
+`54C4BD2D75D03FEEF34FE91BDFDA18C4E88A41EB084A99C5D31D3DACCC593ED4`.
+
+The serial ordinary-launch `--cases networklist duplicate busy` matrix passed
+**373 checks** across both EXEs in Release/Debug. All twelve startup cases
+(absent/enabled/disabled old adapter × four binaries) removed exact-name and
+numeric-suffix fixture profiles/signatures before the running app was stopped.
+Protected fixture records and every other pre-existing key/value remained
+unchanged; the complete snapshot matched after fixture cleanup. Cross-EXE
+duplicates could not delete either stale or active-instance records. Native-
+client collisions retained their existing device settings and passed loopback
+TCP/UDP reflection; silent builds emitted no output. All fixture adapters were
+removed. No LocalSystem launch was performed. Artifacts:
+`build/adapter-reuse-20261211-042457-50f98d0f/`.
+
+## Idle same-name Wintun replacement (2026-12-11, superseded)
 
 This replaces the historical existing-interface refusal. After acquiring the
 instance mutex, startup can remove an idle same-alias Wintun and create a clean

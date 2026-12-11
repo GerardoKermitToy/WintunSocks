@@ -13,7 +13,7 @@ if(EXISTS "${DLL}")
   endif()
   # Preserve the complete upstream DLL interface, not just the subset imported
   # by the bridge. No new public capability/check functions are permitted.
-  set(dll_symbols ${symbols} WintunDeleteDriver WintunGetRunningDriverVersion)
+  set(dll_symbols ${symbols} WintunOpenAdapter WintunDeleteDriver WintunGetRunningDriverVersion)
   string(REGEX MATCHALL "[\r\n][ \t]+[0-9]+[ \t]+[0-9A-Fa-f]+[ \t]+[0-9A-Fa-f]+[ \t]+Wintun[A-Za-z]+" exported_symbols "${exports}")
   set(actual_exports)
   foreach(symbol IN LISTS exported_symbols)

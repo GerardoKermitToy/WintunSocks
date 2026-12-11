@@ -193,8 +193,8 @@ bool matches_adapter_profile(std::wstring_view profile, std::wstring_view descri
 void cleanup_stale_network_profiles(std::string_view adapter_alias) noexcept {
     try {
         const auto alias = widen(adapter_alias);
-        NET_LUID current{};
-        if (ConvertInterfaceAliasToLuid(alias.c_str(), &current) == NO_ERROR) return;
+        // An existing same-name interface does not make every old profile active.
+        // Check each candidate's actual NLM connections instead of skipping all.
         // Avoid COM startup entirely when no profile has our legacy identity.
         std::vector<std::wstring> candidates;
         for (const auto& name : subkeys(profiles_path))
@@ -209,7 +209,6 @@ void cleanup_stale_network_profiles(std::string_view adapter_alias) noexcept {
             if (!signatures || !stale_network(list.manager.Get(), profile)) continue;
             // Revalidate immediately before deleting. Any active association,
             // managed signature, renamed profile or changed signature is unsafe.
-            if (ConvertInterfaceAliasToLuid(alias.c_str(), &current) == NO_ERROR) return;
             if (!legacy_profile(name, alias) || !stale_network(list.manager.Get(), profile) ||
                 legacy_signatures(profile, alias) != signatures) continue;
             for (const auto& signature : *signatures) {

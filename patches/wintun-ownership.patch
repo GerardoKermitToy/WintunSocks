@@ -1,5 +1,5 @@
 diff --git a/api/adapter.c b/api/adapter.c
-index 0dd8c42..d84cc5d 100644
+index 0dd8c42..3843231 100644
 --- a/api/adapter.c
 +++ b/api/adapter.c
 @@ -110,80 +110,6 @@ cleanupKey:
@@ -97,6 +97,15 @@ index 0dd8c42..d84cc5d 100644
  }
  
  static _Return_type_success_(return != FALSE)
+@@ -486,7 +411,7 @@ WaitForInterface(_In_ WCHAR *InstanceId)
+         LastError = LOG_ERROR(HRet, L"Failed to create device query");
+         goto cleanupEvent;
+     }
+-    LastError = WaitForSingleObject(Ctx.Event, 15000);
++    LastError = WaitForSingleObject(Ctx.Event, 60000);
+     if (LastError != WAIT_OBJECT_0)
+     {
+         if (LastError == WAIT_FAILED)
 @@ -541,9 +466,7 @@ WintunCreateAdapter(LPCWSTR Name, LPCWSTR TunnelType, const GUID *RequestedGUID)
          goto cleanup;
      }

@@ -1,7 +1,6 @@
 LIBRARY wintun.dll
 EXPORTS
     WintunCreateAdapter
-    WintunOpenAdapter
     WintunCloseAdapter
     WintunGetAdapterLUID
     WintunStartSession

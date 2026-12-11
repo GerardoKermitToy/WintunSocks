@@ -20,21 +20,42 @@ void throws(const std::function<void()>& action, const char* name) {
     bool threw = false; try { action(); } catch (const std::exception&) { threw = true; }
     check(threw, name);
 }
-void test_adapter_reclaim_identity() {
-    constexpr wchar_t exact[] = L"Wintun\0";
-    constexpr wchar_t mixed[] = L"Other\0wInTuN\0Other2\0";
-    constexpr wchar_t prefix[] = L"WintunExtra\0";
-    constexpr wchar_t suffix[] = L"OtherWintun\0";
-    constexpr wchar_t single_null[] = L"Wintun";
-    constexpr wchar_t trailing_data[] = L"Wintun\0\0Other\0";
-    constexpr wchar_t empty[] = L"\0";
-    check(ws::wintun_hardware_ids(exact), "adapter reclaim accepts the exact Wintun hardware ID");
-    check(ws::wintun_hardware_ids(mixed), "adapter reclaim checks all MULTI_SZ entries without case sensitivity");
-    for (const auto ids : {std::span<const wchar_t>(prefix), std::span<const wchar_t>(suffix),
-            std::span<const wchar_t>(single_null), std::span<const wchar_t>(trailing_data),
-            std::span<const wchar_t>(empty), std::span<const wchar_t>()})
-        check(!ws::wintun_hardware_ids(ids), "adapter reclaim rejects foreign or malformed hardware IDs");
-    throws([] { ws::reclaim_adapter(""); }, "adapter reclaim rejects an empty identity without native mutations");
+struct AdapterCreation {
+    static inline std::string calls;
+    static inline bool first = false, second = false, removal_error = false;
+    static WINTUN_ADAPTER_HANDLE WINAPI create(LPCWSTR name, LPCWSTR type, const GUID* guid) {
+        check(std::wstring_view(name) == L"127_0_0_1_1234", "adapter creation keeps the requested name");
+        check(std::wstring_view(type) == ws::adapter_tunnel_type && !guid, "adapter creation keeps the standard Wintun arguments");
+        const bool success = calls.empty() ? first : second;
+        calls += 'C';
+        SetLastError(success ? ERROR_SUCCESS : ERROR_DEVICE_NOT_AVAILABLE);
+        return success ? reinterpret_cast<WINTUN_ADAPTER_HANDLE>(uintptr_t(1)) : nullptr;
+    }
+    static void remove(LPCWSTR name) {
+        check(std::wstring_view(name) == L"127_0_0_1_1234", "adapter removal uses the requested name directly");
+        calls += 'R';
+        if (removal_error) throw std::runtime_error("injected native removal failure");
+    }
+};
+void test_adapter_creation() {
+    const ws::AdapterCreateApi api{AdapterCreation::create, AdapterCreation::remove};
+    for (bool removal_error : {false, true}) {
+        AdapterCreation::calls.clear();
+        AdapterCreation::first = true;
+        AdapterCreation::second = false;
+        AdapterCreation::removal_error = removal_error;
+        check(ws::create_adapter(L"127_0_0_1_1234", api) != nullptr && AdapterCreation::calls == "C",
+            "successful creation never enumerates, opens or removes existing adapters");
+        AdapterCreation::calls.clear();
+        AdapterCreation::first = false;
+        AdapterCreation::second = true;
+        check(ws::create_adapter(L"127_0_0_1_1234", api) != nullptr && AdapterCreation::calls == "CRC",
+            "failed creation removes by name and retries even if removal reports an error");
+        AdapterCreation::calls.clear();
+        AdapterCreation::second = false;
+        throws([&] { ws::create_adapter(L"127_0_0_1_1234", api); }, "a failed second create reports the native error");
+        check(AdapterCreation::calls == "CRC", "failed creation has no extra attempts, checks or waits");
+    }
 }
 void test_adapter_names() {
     auto proxy = ws::parse_proxy("127.0.0.1:1234");
@@ -211,7 +232,7 @@ int main() {
         ws::Winsock winsock;
         test_options(check);
         test_adapter_names();
-        test_adapter_reclaim_identity();
+        test_adapter_creation();
         test_route_policy();
         test_routes(check);
         test_packet_filter(check);

@@ -49,9 +49,11 @@ application.** More-specific routes, such as local subnet and VPN routes, still
 win. This is not a kill switch or a guarantee against DNS or IPv6 leaks.
 
 Press **Ctrl+C** to stop the console version gracefully and remove its temporary
-adapter and routes. If an idle Wintun adapter with the same name is left over,
-the next launch automatically replaces it; manual deletion is unnecessary.
-An adapter in use by another process is not taken over.
+adapter and routes. An existing adapter name is not a startup restriction: the
+application creates first; if creation fails, it removes the same-name Wintun and
+tries again. Manual deletion is unnecessary. Before creating the adapter, it
+also removes stale Windows network profiles for that adapter; active and
+unrelated network profiles are preserved.
 
 ## Configuration files and profiles
 
@@ -260,9 +262,9 @@ temporary routes and the adapter, restores route priorities changed by the
 application and safely cleans up its own Windows network profiles.
 
 Only one running instance may use the same adapter name. Different credentials
-or IPv6 settings produce separate names. An idle same-name Wintun is replaced
-automatically, but a running tunnel is not taken over. If startup fails, check
-the console version's error message.
+or IPv6 settings produce separate names. A leftover adapter does not block
+creation; if creation fails, the same-name Wintun is removed and creation is
+retried. If startup still fails, check the console version's error message.
 
 ### Exit codes
 

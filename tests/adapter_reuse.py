@@ -1,6 +1,7 @@
-"""Elevated, serial, loopback-only regressions for leftover Wintun adapters.
+"""Elevated, serial, loopback-only regressions for create-first Wintun setup.
 
-Creates only isolated fixture adapters and documentation-address host routes.
+Creates isolated fixture adapters, synthetic NetworkList records and
+documentation-address host routes.
 No preferred defaults, remote targets, driver rebuilds or signing changes.
 Run from the repository root: python -I tests/adapter_reuse.py
 """
@@ -40,6 +41,16 @@ class Wintun:
         self.ip = ctypes.WinDLL("iphlpapi", use_last_error=True)
         self.ip.ConvertInterfaceAliasToLuid.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_uint64)]
         self.ip.ConvertInterfaceAliasToLuid.restype = wintypes.DWORD
+        self.ip.ConvertInterfaceLuidToAlias.argtypes = [ctypes.POINTER(ctypes.c_uint64), wintypes.LPWSTR, ctypes.c_size_t]
+        self.ip.ConvertInterfaceLuidToAlias.restype = wintypes.DWORD
+
+    def alias(self, luid):
+        value = ctypes.c_uint64(luid)
+        name = ctypes.create_unicode_buffer(257)
+        error = self.ip.ConvertInterfaceLuidToAlias(ctypes.byref(value), name, len(name))
+        if error:
+            raise ctypes.WinError(error)
+        return name.value
 
     def luid(self, alias):
         value = ctypes.c_uint64()
@@ -48,23 +59,33 @@ class Wintun:
             raise ctypes.WinError(error)
         return value.value
 
+    def wait_removed(self, luid):
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                self.alias(luid)
+            except OSError as error:
+                if error.winerror not in (2, 87, 1168):
+                    raise
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Fixture adapter removal timed out: " + str(luid))
+            time.sleep(0.05)
+
     @contextlib.contextmanager
     def adapter(self, alias):
         life.check(life.no_adapter(alias), "fixture name is unused: " + alias)
         handle = self.dll.WintunCreateAdapter(alias, "Wintun SOCKS5", None)
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
+        original_luid = self.luid(alias)
         try:
             yield handle
         finally:
             self.dll.WintunCloseAdapter(handle)
-            # PnP teardown is asynchronous, especially for a disabled fixture.
-            # Do not race it or borrow its name in a following test.
-            deadline = time.monotonic() + 15
-            while not life.no_adapter(alias):
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Fixture adapter removal timed out: " + alias)
-                time.sleep(0.05)
+            # The first create may rename this fixture. Track its LUID, not the
+            # old name, while waiting for asynchronous PnP fixture teardown.
+            self.wait_removed(original_luid)
 
     @contextlib.contextmanager
     def session(self, handle):
@@ -98,13 +119,25 @@ def unchanged(alias, before, label):
     life.check(after == before, label)
 
 
-def stale_settings(alias):
+def guards_unchanged(guards, label):
+    actual = {name: state(name) for name in guards}
+    if actual != guards:
+        (life.ARTIFACTS / (label + "-guards.json")).write_text(
+            json.dumps({"before": guards, "after": actual}, indent=2), encoding="utf-8")
+    life.check(actual == guards, label + ": unrelated fixtures unchanged")
+
+
+def stable_settings(alias):
     life.powershell("$ErrorActionPreference='Stop'; Set-NetIPInterface -InterfaceAlias '" + alias +
                     "' -AddressFamily IPv4 -Dhcp Disabled -RouterDiscovery Disabled -DadTransmits 0; "
                     "Get-NetIPAddress -InterfaceAlias '" + alias + "' -AddressFamily IPv4 "
                     "-ErrorAction SilentlyContinue | Where-Object IPAddress -Like '169.254.*' | "
-                    "Remove-NetIPAddress -Confirm:$false -ErrorAction Stop; "
-                    "New-NetIPAddress -InterfaceAlias '" + alias +
+                    "Remove-NetIPAddress -Confirm:$false -ErrorAction Stop; exit 0")
+
+
+def stale_settings(alias):
+    stable_settings(alias)
+    life.powershell("$ErrorActionPreference='Stop'; New-NetIPAddress -InterfaceAlias '" + alias +
                     "' -IPAddress 198.51.100.123 -PrefixLength 32 -SkipAsSource $true | Out-Null; "
                     "New-NetRoute -InterfaceAlias '" + alias +
                     "' -DestinationPrefix 198.51.100.7/32 -NextHop 0.0.0.0 -RouteMetric 5000 | Out-Null")
@@ -144,7 +177,11 @@ def replace_idle(api, executable, proxy, ipv6, disabled, label):
                        label + ": stale addresses and host routes removed")
             echo(addresses, ipv6, label)
             stop(process, executable, alias, label)
-            life.check(life.no_adapter(alias), label + ": replacement removed on exit")
+    # The fixture still owned its old SW-device handle during the app run.
+    # Release it before asserting that the complete name collision is gone.
+    if not life.no_adapter(alias):
+        api.wait_removed(api.luid(alias))
+    life.check(life.no_adapter(alias), label + ": replacement removed on exit")
     life.check(life.named_event_absent("Stop", alias) and life.named_event_absent("Completed", alias),
                label + ": control events released")
 
@@ -152,20 +189,64 @@ def replace_idle(api, executable, proxy, ipv6, disabled, label):
 def busy_session(api, executable, proxy, label):
     alias = life.alias_for(proxy)
     with api.adapter(alias) as handle:
+        old_luid = api.luid(alias)
         stale_settings(alias)
         before = state(alias)
         life.finish(life.start(executable, [proxy, "--check-config"]), executable, label + "-check-config")
         unchanged(alias, before, label + "-offline-validation-preserves-adapter")
-        with api.session(handle), life.precreated_event("Completed", alias) as completed:
-            process = life.start(executable, [proxy, "--run-seconds", "1"])
-            life.finish(process, executable, label, expected=1, timeout=30)
-            life.check(life.KERNEL32.WaitForSingleObject(completed, 0) == 258,
-                       label + ": failed takeover never publishes readiness")
-            life.check(state(alias) == before, label + ": busy adapter identity/settings/routes preserved")
-        # The same device becomes eligible as soon as the real session ends.
-        process = life.start(executable, [proxy, "--run-seconds", "1"])
-        life.finish(process, executable, label + "-released", timeout=30)
-        life.check(life.no_adapter(alias), label + ": released device reclaimed and cleaned up")
+        # No application-side busy-session refusal: the first native create
+        # succeeds and the DLL moves the old device to an available name.
+        with api.session(handle), life.running(executable, [proxy, "--run-seconds", "90"]) as process:
+            addresses = life.wait_ready(process, alias, ipv6=False)
+            life.check(api.luid(alias) != old_luid, label + ": native client does not block creating the requested alias")
+            life.check(state(api.alias(old_luid)) == before, label + ": successful create preserves the old native device settings")
+            echo(addresses, False, label)
+            stop(process, executable, alias, label)
+    life.check(life.no_adapter(alias), label + ": requested alias cleaned up")
+
+
+def retry_creation(api, helper, proxy, disabled, busy, label):
+    alias = life.alias_for(proxy)
+    with api.adapter(alias) as handle:
+        if disabled:
+            life.powershell("Disable-NetAdapter -Name '" + alias + "' -Confirm:$false")
+        with api.session(handle) if busy else contextlib.nullcontext():
+            life.finish(life.start(helper, [alias]), helper, label, timeout=90)
+    # Release the fixture's create handle first: its live SW-device handle can
+    # otherwise cause Windows to re-enumerate the removed old device. Cleanup
+    # synchronization belongs only to the fixture, never to production startup.
+    if not life.no_adapter(alias):
+        api.wait_removed(api.luid(alias))
+    life.check(life.no_adapter(alias), label + ": failed create removes by name and recreates successfully")
+
+
+def startup_profiles(api, executable, proxy, existing, disabled, label):
+    alias = life.alias_for(proxy)
+    baseline = life.snapshot()
+    with api.adapter(alias) if existing else contextlib.nullcontext():
+        if disabled:
+            life.powershell("Disable-NetAdapter -Name '" + alias + "' -Confirm:$false")
+        with life.cleanup_fixtures(alias) as cases:
+            before = life.snapshot()
+            (life.ARTIFACTS / (label + "-networklist-backup.json")).write_text(
+                json.dumps(before, ensure_ascii=False, indent=2), encoding="utf-8")
+            allowed = life.legacy_candidates(before, alias)
+            with life.running(executable, [proxy, "--run-seconds", "90"]) as process:
+                try:
+                    life.wait_ready(process, alias, ipv6=False)
+                    ready = life.snapshot()
+                    (life.ARTIFACTS / (label + "-networklist-ready.json")).write_text(
+                        json.dumps(ready, ensure_ascii=False, indent=2), encoding="utf-8")
+                    for case, paths, should_delete in cases:
+                        life.check(all((path not in ready) == should_delete for path in paths),
+                                   label + ": startup NetworkList fixture " + case)
+                    life.check(all(ready.get(path) == values for path, values in before.items() if path not in allowed),
+                               label + ": unrelated NetworkList keys/values preserved while running")
+                finally:
+                    stop(process, executable, alias, label)
+    if not life.no_adapter(alias):
+        api.wait_removed(api.luid(alias))
+    life.require_clean(alias, baseline, label)
 
 
 def duplicate(executable, other, proxy, label):
@@ -173,8 +254,10 @@ def duplicate(executable, other, proxy, label):
     with life.running(executable, [proxy, "--run-seconds", "90"]) as owner:
         addresses = life.wait_ready(owner, alias, ipv6=False)
         before = state(alias)
-        with life.opened_event("Completed", alias) as completed, life.opened_event("Stop", alias) as event:
+        with life.cleanup_fixtures(alias), life.opened_event("Completed", alias) as completed, life.opened_event("Stop", alias) as event:
+            profiles = life.snapshot()
             life.finish(life.start(other, [proxy, "--run-seconds", "1"]), other, label + "-duplicate", expected=1)
+            life.check(life.snapshot() == profiles, label + ": duplicate cannot clean startup or active NetworkList records")
             life.check(owner.poll() is None and life.KERNEL32.WaitForSingleObject(completed, 0) == 0 and
                        life.KERNEL32.WaitForSingleObject(event, 0) == 258 and state(alias) == before,
                        label + ": running instance, readiness, stop state and adapter preserved")
@@ -188,8 +271,8 @@ def main():
     parser.add_argument("--configs", nargs="+", default=["Release", "Debug"])
     parser.add_argument("--apps", nargs="+", choices=["wintun-socks", "wintun-socksw"],
                         default=["wintun-socks", "wintun-socksw"])
-    parser.add_argument("--cases", nargs="+", choices=["idle", "disabled", "busy", "duplicate"],
-                        default=["idle", "disabled", "busy", "duplicate"])
+    parser.add_argument("--cases", nargs="+", choices=["idle", "disabled", "busy", "duplicate", "retry", "networklist"],
+                        default=["idle", "disabled", "busy", "duplicate", "retry", "networklist"])
     args = parser.parse_args()
     if not ctypes.windll.shell32.IsUserAnAdmin():
         raise RuntimeError("Run adapter-reuse regressions elevated and serially")
@@ -200,27 +283,38 @@ def main():
     # They must survive every replacement with their exact identities/settings.
     guard = "wintun-reuse-guard-" + uuid.uuid4().hex
     with api.adapter(guard), api.adapter(guard + "-disabled"), local.LocalSocks() as server:
+        # Keep Windows DHCP/APIPA changes out of preservation comparisons.
+        stable_settings(guard)
+        stable_settings(guard + "-disabled")
         life.powershell("Disable-NetAdapter -Name '" + guard + "-disabled' -Confirm:$false")
         guards = {name: state(name) for name in (guard, guard + "-disabled")}
         proxy = "127.0.0.1:" + str(server.port)
         for config in args.configs:
+            if "retry" in args.cases:
+                helper = ROOT / "build" / "vs2026" / config / "adapter-create-retry.exe"
+                for disabled, busy, case in ((False, False, "idle"), (True, False, "disabled"), (False, True, "busy")):
+                    retry_creation(api, helper, proxy, disabled, busy, config.lower() + "-retry-" + case)
+                    guards_unchanged(guards, config + "-retry-" + case)
             for app in args.apps:
                 executable = ROOT / "build" / "vs2026" / config / (app + ".exe")
                 other = executable.with_name(("wintun-socksw" if app == "wintun-socks" else "wintun-socks") + ".exe")
                 prefix = config.lower() + "-" + app
+                if "networklist" in args.cases:
+                    for existing, disabled, case in ((True, False, "existing"), (True, True, "disabled"), (False, False, "absent")):
+                        label = prefix + "-networklist-" + case
+                        startup_profiles(api, executable, proxy, existing, disabled, label)
+                        guards_unchanged(guards, label)
                 for ipv6, disabled in ((False, False), (True, False), (False, True), (True, True)):
                     if ("disabled" if disabled else "idle") not in args.cases:
                         continue
                     label = prefix + ("-dual" if ipv6 else "-v4") + ("-disabled" if disabled else "-idle")
                     replace_idle(api, executable, proxy, ipv6, disabled, label)
-                    life.check(all(state(name) == original for name, original in guards.items()),
-                               label + ": foreign enabled/disabled Wintun devices unchanged")
+                    guards_unchanged(guards, label)
                 if "busy" in args.cases:
                     busy_session(api, executable, proxy, prefix + "-native-busy")
                 if "duplicate" in args.cases:
                     duplicate(executable, other, proxy, prefix + "-mutex-owner")
-                life.check(all(state(name) == original for name, original in guards.items()),
-                           prefix + ": foreign devices unchanged after rejected takeovers")
+                guards_unchanged(guards, prefix + "-create-first")
     life.check(life.no_adapter(guard) and life.no_adapter(guard + "-disabled"), "fixture adapters removed")
     print(f"[PASS] {life.checks} adapter-reuse checks; artifacts: {life.ARTIFACTS}", flush=True)
 

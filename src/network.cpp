@@ -1,4 +1,5 @@
 #include "network.hpp"
+#include "adapter_reuse.hpp"
 #include "shutdown.hpp"
 #include <algorithm>
 #include <array>
@@ -152,8 +153,7 @@ Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const Adapte
     }
     try {
         check_stop(stop_);
-        adapter_ = WintunCreateAdapter(widen(name).c_str(), adapter_tunnel_type, nullptr);
-        if (!adapter_) fail("WintunCreateAdapter (administrator required)");
+        adapter_ = create_adapter(widen(name).c_str());
         WintunGetAdapterLUID(adapter_, &luid);
         DWORD e = ConvertInterfaceLuidToIndex(&luid, &index);
         if (e) fail("ConvertInterfaceLuidToIndex", e);

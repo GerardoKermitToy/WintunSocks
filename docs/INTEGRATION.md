@@ -76,16 +76,16 @@ before DNS, stale-profile cleanup or adapter creation, and holds ownership
 through all cleanup. A duplicate is rejected with exit code `1` before changing
 an active instance's events. Mutex ownership, not existence of an observer's
 handle, identifies an active run. An unowned or abandoned mutex is reusable.
-With a free lock, the application automatically replaces an idle same-name
-Wintun before DNS and routing snapshots, discarding its old addresses/routes.
-The exact interface GUID and Wintun hardware ID select the only device eligible
-for removal; an unrelated device is never removed because of its display name.
-A driver session is reserved before removal to protect active clients outside
-the mutex protocol. A disabled selected Wintun is removed without enabling it.
-The replacement uses the normal temporary-adapter lifecycle and is removed on
-exit. This is replacement under the same alias, not preservation of the old
-GUID, interface index, addresses or settings. Required reboots and PnP errors
-remain startup errors, never a reason to reboot Windows automatically.
+With a free lock, adapter setup calls `WintunCreateAdapter` directly, without an
+application-side GUID lookup, hardware-ID validation or driver-session probe.
+If creation fails, it removes the same-name Wintun using the existing Wintun
+PnP name property and calls `WintunCreateAdapter` again. A missing old device is
+not an error; a removal error is logged but does not prevent the second create.
+There is no application-side removal timer or wait loop. The DLL's normal name
+handling applies when the first create succeeds; old GUIDs, indices and settings
+are not preserved by contract. Only the new create handle is used by the bridge
+and removed during normal cleanup. Required reboots and final native creation
+errors are reported, never handled by automatically rebooting Windows.
 
 ## Socket binding
 
@@ -333,6 +333,13 @@ The console version also handles Ctrl+C/Ctrl+Break. Both versions handle
 window. A canceled shutdown does not stop the application. Confirmed Windows
 shutdown uses a shared four-second cleanup budget; named-event stops use the
 ordinary cleanup limits.
+
+Before creating the adapter, while holding the per-alias instance mutex, startup
+removes eligible stale NetworkList profiles and their unmanaged signatures for
+that exact adapter alias. This runs before the new profile-tracking snapshot,
+including when an older same-name Wintun still exists. Each candidate's own NLM
+connections are checked; the existence of a same-name interface does not suppress
+cleanup of orphaned records. No startup polling or wait is added.
 
 Bridge sessions close first, routes are rolled back, then the adapter and
 provably owned NetworkList profiles/signatures are removed. Normal cleanup
