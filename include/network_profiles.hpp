@@ -20,6 +20,7 @@ public:
     ~NetworkProfiles();
     NetworkProfiles(const NetworkProfiles&) = delete;
     NetworkProfiles& operator=(const NetworkProfiles&) = delete;
+    HANDLE event() const noexcept;
     void capture(const NET_LUID& luid, bool force = false) noexcept;
     void cleanup() noexcept;
 };

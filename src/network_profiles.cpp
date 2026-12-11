@@ -8,6 +8,7 @@
 namespace ws {
 namespace {
 using Microsoft::WRL::ComPtr;
+constexpr wchar_t network_list_path[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
 constexpr wchar_t profiles_path[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Profiles";
 constexpr wchar_t signatures_path[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Signatures\\Unmanaged";
 constexpr wchar_t managed_path[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Signatures\\Managed";
@@ -233,25 +234,55 @@ struct NetworkProfiles::Impl {
     GUID adapter{};
     bool attached = false;
     bool warned = false;
-    uint64_t next_capture = 0;
+    HKEY watch_key = nullptr;
+    HANDLE changed = nullptr;
+    ~Impl() {
+        // Cancel the native watch before its event disappears. Adapter outlives
+        // the bridge's joined thread-pool wait on this event.
+        if (watch_key) RegCloseKey(watch_key);
+        if (changed) CloseHandle(changed);
+    }
+    void arm() {
+        ResetEvent(changed);
+        const auto error = RegNotifyChangeKeyValue(watch_key, TRUE,
+            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC, changed, TRUE);
+        if (error) {
+            RegCloseKey(std::exchange(watch_key, nullptr));
+            ResetEvent(changed); // a disabled optional watch must not spin
+            fail("Watch NetworkList changes", error);
+        }
+    }
 };
 NetworkProfiles::NetworkProfiles() : impl_(std::make_unique<Impl>()) {
     try {
         impl_->original_profiles = subkeys(profiles_path);
         impl_->original_signatures = subkeys(signatures_path);
         impl_->snapshot_valid = true;
+        const auto error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, network_list_path, 0,
+            KEY_NOTIFY | KEY_WOW64_64KEY, &impl_->watch_key);
+        if (error) fail("Open NetworkList change notifications", error);
+        impl_->changed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!impl_->changed) {
+            RegCloseKey(std::exchange(impl_->watch_key, nullptr));
+            fail("CreateEvent(NetworkList changes)");
+        }
+        impl_->arm();
     } catch (const std::exception& error) {
         // Without a baseline, do not guess which records are ours. Housekeeping
         // is optional and must not prevent a usable adapter from starting.
-        log(std::string("[WARN] Network profile snapshot unavailable: ") + error.what());
+        log(std::string("[WARN] Network profile tracking initialization: ") + error.what());
     }
 }
 NetworkProfiles::~NetworkProfiles() = default;
+HANDLE NetworkProfiles::event() const noexcept { return impl_->watch_key ? impl_->changed : nullptr; }
 void NetworkProfiles::capture(const NET_LUID& luid, bool force) noexcept {
     try {
         if (!impl_->snapshot_valid) return;
-        if (!force && now_ms() < impl_->next_capture) return;
-        impl_->next_capture = now_ms() + 1000;
+        const bool changed = impl_->watch_key && WaitForSingleObject(impl_->changed, 0) == WAIT_OBJECT_0;
+        if (!force && !changed) return;
+        // Arm before enumeration so edits racing capture are not lost. No
+        // timer, COM enumeration or registry scan runs while nothing changes.
+        if (changed) impl_->arm();
         GUID adapter{};
         const auto error = ConvertInterfaceLuidToGuid(&luid, &adapter);
         if (error) fail("Get Wintun GUID for network profile tracking", error);

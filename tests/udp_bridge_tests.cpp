@@ -31,11 +31,15 @@ struct MemoryAdapter {
     void commit_send(std::span<uint8_t> bytes) { emitted.emplace_back(bytes.begin(), bytes.end()); }
     bool send(std::span<const uint8_t> bytes) { emitted.emplace_back(bytes.begin(), bytes.end()); return true; }
 };
+uint64_t udp_test_clock_offset = 0;
+uint64_t udp_test_now_ms() { return now_ms() + udp_test_clock_offset; }
 }
 // network.hpp was parsed above, so only Bridge's adapter parameter and uses
 // change. No production code path is reimplemented or exposed for the fixture.
 #define Adapter MemoryAdapter
+#define now_ms udp_test_now_ms
 #include "../src/bridge.cpp"
+#undef now_ms
 #undef Adapter
 
 void test_udp_reassembly(const std::function<void(bool, const char*)>& check);
@@ -253,6 +257,37 @@ struct Fixture {
         check(std::equal(payload.begin(), payload.end(), udp.begin() + 8), "UDP reply preserves the payload");
     }
 };
+void test_idle_deadline(bool ipv6) {
+    struct RestoreClock { ~RestoreClock() { ws::udp_test_clock_offset = 0; } } restore;
+    Fixture fixture; fixture.establish(ipv6); fixture.settle();
+    check(fixture.bridge.wait_timeout() > 59000 && fixture.bridge.wait_timeout() <= 60001,
+        "ready UDP association sleeps to its idle deadline, without 250ms polling or empty lwIP timers");
+    ws::udp_test_clock_offset = 30000;
+    fixture.inject(client_packet(ipv6, 7));
+    fixture.until([&] { return fixture.proxy.records.size() == 2; }); fixture.settle();
+    check(fixture.bridge.wait_timeout() > 59000, "UDP fast send moves the deadline without scanning idle flows");
+    ws::udp_test_clock_offset = 61000;
+    fixture.settle();
+    check(fixture.bridge.wait_timeout() > 28000, "the replaced original UDP deadline cannot expire the association");
+    const auto emitted = fixture.adapter.emitted.size();
+    ws::udp_test_clock_offset = 91002;
+    fixture.settle();
+    check(fixture.bridge.wait_timeout() == INFINITE && fixture.adapter.emitted.size() == emitted,
+        "last UDP idle expiry emits no ICMP and restores indefinite event-only sleep");
+    ws::udp_test_clock_offset = 0;
+    std::printf("PASS UDP IPv%d: event-only idle wait, activity reschedule and expiry\n", ipv6 ? 6 : 4);
+}
+void test_fragment_timers(bool ipv6) {
+    Fixture fixture;
+    auto parts = fragments(client_packet(ipv6, 3016));
+    fixture.adapter.input.push_back(parts.front()); fixture.bridge.step();
+    check(fixture.bridge.wait_timeout() <= 1000 && fixture.proxy.records.empty(),
+        "incomplete datagram arms the real reassembly timer without creating a UDP flow");
+    for (size_t i = 1; i < parts.size(); ++i) fixture.adapter.input.push_back(parts[i]);
+    fixture.until([&] { return fixture.proxy.records.size() == 1; }); fixture.settle();
+    check(fixture.bridge.wait_timeout() > 14000,
+        "completed IP reassembly immediately cancels its cyclic timer (IPv6 admission metadata keeps its own expiry)");
+}
 void test_parser() {
     const ws::Bytes payload{0, 255, 17};
     for (const bool ipv6 : {false, true}) {
@@ -440,6 +475,7 @@ int main() {
         ws::set_logging_enabled(false); ws::Winsock winsock;
         test_parser(); test_udp_reassembly(check);
         for (const bool ipv6 : {false, true}) {
+            test_idle_deadline(ipv6); test_fragment_timers(ipv6);
             test_changed_remote(ipv6); test_oversize(ipv6, false); test_oversize(ipv6, true);
             test_size_boundaries(ipv6); test_last_quote(ipv6); test_drop_logging(ipv6); test_domain(ipv6); test_queue(ipv6);
         }

@@ -179,6 +179,61 @@ void test_socket_notifications(const std::function<void(bool, const char*)>& che
         check(external.take_network_change(), "network wait rearms for a later outage/recovery notification");
         again.join(); ResetEvent(network_event.value);
     }
+    {
+        Event timer_input, timer_stop;
+        ws::SocketNotifications timed(timer_input.value, timer_stop.value);
+        ws::SocketNotifications::Registration first(timed), second(timed), cancelled(timed);
+        unsigned first_calls = 0, second_calls = 0, cancelled_calls = 0;
+        first.on_ready([](void* arg) { ++*static_cast<unsigned*>(arg); }, &first_calls);
+        second.on_ready([](void* arg) { ++*static_cast<unsigned*>(arg); }, &second_calls);
+        cancelled.on_ready([](void* arg) { ++*static_cast<unsigned*>(arg); }, &cancelled_calls);
+        check(timed.wait_timeout(1000) == INFINITE, "an empty IOCP has no housekeeping timer");
+        first.deadline(61000); second.deadline(16000); cancelled.deadline(1250);
+        cancelled.reset();
+        check(timed.wait_timeout(1000) == 15000, "only the earliest live operation deadline bounds the wait");
+        timed.dispatch(15999);
+        check(first_calls == 0 && second_calls == 0 && cancelled_calls == 0,
+            "idle registrations are not inspected or dispatched before their deadlines");
+        timed.dispatch(16000);
+        check(second_calls == 1 && first_calls == 0 && timed.wait_timeout(16000) == 45000,
+            "a deadline activates only its owner and is consumed once");
+        first.deadline(91000); first.deadline(91000);
+        timed.dispatch(61000);
+        check(first_calls == 0 && timed.wait_timeout(61000) == 30000,
+            "activity replaces the idle deadline without leaving a stale timer");
+        first.replace(writable_socket());
+        timed.dispatch(91000);
+        check(first_calls == 1 && timed.wait_timeout(91000) == INFINITE,
+            "socket replacement preserves the operation deadline and callback");
+        second.deadline(92000); second.deadline(UINT64_MAX);
+        timed.dispatch(93000);
+        check(second_calls == 1 && timed.wait_timeout(93000) == INFINITE,
+            "cancelling the final deadline restores an unbounded event wait");
+    }
+    {
+        Event profile_input, profile_stop, profile_event;
+        ws::SocketNotifications profiles(profile_input.value, profile_stop.value, {}, nullptr, profile_event.value);
+        std::jthread signal([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            SetEvent(profile_event.value);
+        });
+        profiles.wait(INFINITE);
+        check(profiles.take_profile_change() && !profiles.take_profile_change() && !profiles.take_network_change(),
+            "NetworkList notification wakes the IOCP once without route recovery or periodic COM polling");
+        signal.join(); ResetEvent(profile_event.value);
+    }
+    {
+        Event idle_input, idle_stop;
+        ws::SocketNotifications idle(idle_input.value, idle_stop.value);
+        std::jthread signal([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            idle.wake();
+        });
+        const auto before_idle = ws::now_ms();
+        idle.wait(INFINITE);
+        check(ws::now_ms() - before_idle >= 250 && idle.wait_timeout() == INFINITE,
+            "idle wait stays asleep past the old 250ms cadence until a real completion");
+    }
     SetEvent(input.value);
     auto before = ws::now_ms();
     notifications.wait(5000);

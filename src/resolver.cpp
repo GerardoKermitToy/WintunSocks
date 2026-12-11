@@ -6,6 +6,12 @@
 #include <limits>
 
 namespace ws {
+struct Resolver::Signal {
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::atomic<bool> retired = false;
+    Signal() { if (!event) fail("CreateEvent(DNS notifications)"); }
+    ~Signal() { CloseHandle(event); }
+};
 struct Resolver::Query {
     struct Operation : OVERLAPPED { Query* query = nullptr; } operation{};
     ResolverApi api;
@@ -17,27 +23,36 @@ struct Resolver::Query {
     HANDLE completed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<DWORD> status = WSA_IO_PENDING;
     std::shared_ptr<Query> pending; // pins native output/OVERLAPPED until completion
+    std::shared_ptr<Signal> signal;
+    void (*ready)(void*) = nullptr;
+    void* context = nullptr;
     uint64_t deadline;
     uint16_t port;
     bool cancelled = false;
-    Query(ResolverApi api, std::string_view host, uint16_t port, uint64_t deadline, int family, int type)
-        : api(api), host(widen(host)), deadline(deadline), port(port) {
+    Query(ResolverApi api, std::shared_ptr<Signal> signal, std::string_view host, uint16_t port,
+            uint64_t deadline, int family, int type)
+        : api(api), host(widen(host)), signal(std::move(signal)), deadline(deadline), port(port) {
         if (!completed) fail("CreateEvent(DNS completion)");
         operation.query = this;
         hints.ai_family = family;
         hints.ai_socktype = type;
     }
     ~Query() {
+        signal->retired.store(true);
         if (addresses) api.release(addresses);
         CloseHandle(completed);
     }
     static void CALLBACK complete(DWORD error, DWORD, OVERLAPPED* operation) {
         auto& query = *static_cast<Operation*>(operation)->query;
+        auto signal = query.signal;
         auto keep_alive = std::move(query.pending);
         query.status.store(error, std::memory_order_release);
-        // No flow/lwIP access on this callback thread. The ordinary maintenance
-        // pass polls the result, with at most its existing 250 ms cadence.
+        // The callback only signals events. Flow callbacks run on the owner
+        // thread after its IOCP wakes, with no periodic DNS polling. Drop the
+        // native self-reference before waking collection of cancelled queries.
         SetEvent(query.completed);
+        keep_alive.reset();
+        SetEvent(signal->event);
     }
     void cancel() noexcept {
         if (!cancelled && status.load(std::memory_order_acquire) == WSA_IO_PENDING) {
@@ -46,6 +61,16 @@ struct Resolver::Query {
         }
     }
 };
+Resolver::Resolver(ResolverApi api) : api_(api), signal_(std::make_shared<Signal>()) {}
+HANDLE Resolver::event() const { return signal_->event; }
+void Resolver::dispatch() {
+    ResetEvent(signal_->event); // completion racing the scan leaves it signaled
+    for (auto& weak : queries_) if (auto query = weak.lock()) {
+        if (query->status.load(std::memory_order_acquire) == WSA_IO_PENDING) continue;
+        if (const auto callback = std::exchange(query->ready, nullptr)) callback(query->context);
+    }
+    collect();
+}
 Resolver::~Resolver() {
     // Cancel all first, then join only at bridge teardown, not when one flow
     // fails/expires. Native request storage must outlive asynchronous cancel.
@@ -53,14 +78,15 @@ Resolver::~Resolver() {
     for (auto& weak : queries_) if (auto query = weak.lock()) WaitForSingleObject(query->completed, INFINITE);
 }
 void Resolver::collect() noexcept {
-    std::erase_if(queries_, [](const auto& weak) { return weak.expired(); });
+    if (signal_->retired.exchange(false))
+        std::erase_if(queries_, [](const auto& weak) { return weak.expired(); });
     compact_vector(queries_);
 }
 std::unique_ptr<Resolver::Request> Resolver::start(std::string_view host, uint16_t port, uint64_t deadline, int family, int type) {
     if (host.empty() || host.find('\0') != host.npos || !port) throw std::runtime_error("Invalid proxy/relay host/port");
     const auto now = now_ms();
     if (now >= deadline) throw std::runtime_error("Proxy/relay DNS timed out");
-    auto query = std::make_shared<Query>(api_, host, port, deadline, family, type);
+    auto query = std::make_shared<Query>(api_, signal_, host, port, deadline, family, type);
     auto request = std::unique_ptr<Request>(new Request(query));
     collect();
     queries_.push_back(query); // all throwing allocations precede the native call
@@ -74,7 +100,11 @@ std::unique_ptr<Resolver::Request> Resolver::start(std::string_view host, uint16
     if (error != WSA_IO_PENDING) Query::complete(error, 0, &query->operation);
     return request;
 }
-Resolver::Request::~Request() { query_->cancel(); }
+Resolver::Request::~Request() { query_->ready = nullptr; query_->cancel(); }
+uint64_t Resolver::Request::deadline() const { return query_->deadline; }
+void Resolver::Request::on_ready(void (*callback)(void*), void* context) {
+    query_->ready = callback; query_->context = context;
+}
 std::optional<std::vector<Endpoint>> Resolver::Request::poll_all(uint64_t now) {
     const auto status = query_->status.load(std::memory_order_acquire);
     if (status == WSA_IO_PENDING) {

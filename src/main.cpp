@@ -162,12 +162,15 @@ int run_application(int argc, char** argv) {
             "; SkipAsSource=" + source_policy + ". Ctrl+C to stop.");
         stop.check();
         ws::NetworkChanges network_changes(adapter.luid);
-        ws::Bridge bridge(adapter, options.proxy, outbound, stop_event, network_changes.event());
+        ws::Bridge bridge(adapter, options.proxy, outbound, stop_event, network_changes.event(), {}, adapter.profiles_event());
         stop.publish_completed();
         ws::log("Completed event: " + ws::utf8(ws::completed_event_name(adapter.name)) + " (signaled)");
         std::atomic<bool> tests_done = false;
         std::jthread tester;
-        if (options.self_test) tester = std::jthread([&] { results = ws::run_self_tests(adapter, options.test_address, options.test_address6, stop_event); tests_done.store(true); });
+        if (options.self_test) tester = std::jthread([&] {
+            results = ws::run_self_tests(adapter, options.test_address, options.test_address6, stop_event);
+            tests_done.store(true); bridge.wake();
+        });
         const auto end = options.seconds ? ws::now_ms() + uint64_t(options.seconds) * 1000 : 0;
         try {
             while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0 && !tests_done.load()) {
@@ -185,7 +188,7 @@ int run_application(int argc, char** argv) {
                     }
                 }
                 bridge.step();
-                adapter.track_network_profiles();
+                if (bridge.take_profile_change()) adapter.track_network_profiles();
                 const auto now = ws::now_ms();
                 if (end && now >= end) break;
                 const auto timeout = end ? std::min<DWORD>(bridge.wait_timeout(), static_cast<DWORD>(end - now)) : bridge.wait_timeout();

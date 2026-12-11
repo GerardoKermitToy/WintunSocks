@@ -127,7 +127,7 @@ void test_domain_relay() {
     send_bytes(peer.get(), ws::Bytes{9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x14, 0xe9});
     stream.advance(POLLRDNORM);
     check(!stream.failed(), "domain relay parsing starts nonblocking native DNS");
-    check(!stream.ready() && stream.interests() == 0, "pending DNS waits for maintenance without rearming a busy control socket");
+    check(!stream.ready() && stream.interests() == 0, "pending DNS waits for completion without rearming a busy control socket");
     for (int i = 0; i < 300 && !stream.ready() && !stream.failed(); ++i) {
         stream.watch(stream.interests()); notifications.wait(10);
         stream.advance(stream.take_events()); // includes maintenance calls with zero events

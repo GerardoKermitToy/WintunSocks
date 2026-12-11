@@ -4,6 +4,7 @@
 #include <atomic>
 #include <list>
 #include <limits>
+#include <map>
 
 namespace ws {
 namespace {
@@ -13,7 +14,7 @@ struct Port {
     ~Port() { if (value) CloseHandle(value); }
     void reset() { if (value) CloseHandle(std::exchange(value, nullptr)); }
 };
-constexpr ULONG_PTR network_completion_key = 1;
+constexpr ULONG_PTR network_completion_key = 1, dns_completion_key = 2, profile_completion_key = 3;
 // Context and port outlive every callback, including cancellation at teardown.
 struct EventWait {
     HANDLE port, event;
@@ -58,15 +59,18 @@ struct SocketNotifications::Node {
     void (*callback)(void*) = nullptr;
     void* context = nullptr;
     std::list<Node>::iterator position;
+    using Deadlines = std::multimap<uint64_t, Node*>;
+    std::optional<Deadlines::iterator> timer;
     explicit Node(Socket socket) : socket(std::move(socket)) {}
 };
 struct SocketNotifications::Impl {
     Resolver resolver;
     Port port;
     std::atomic<DWORD> callback_error = ERROR_SUCCESS;
-    EventWait input, stop;
-    std::unique_ptr<EventWait> network;
-    bool network_changed = false;
+    EventWait input, stop, dns;
+    std::unique_ptr<EventWait> network, profiles;
+    bool network_changed = false, profiles_changed = false;
+    Node::Deadlines deadlines;
     std::list<Node> sockets; // stable completion keys until REMOVE, not until flow destruction
     std::vector<SOCK_NOTIFY_REGISTRATION> changes;
     std::vector<Node*> updates, ready, processing;
@@ -87,24 +91,30 @@ struct SocketNotifications::Impl {
         if (node.dirty) updates[node.dirty_index] = nullptr;
         node.dirty = false;
     }
-    Impl(HANDLE input, HANDLE stop, ResolverApi resolver_api, HANDLE network)
-        : resolver(resolver_api), input(port.value, input, callback_error), stop(port.value, stop, callback_error) {
+    Impl(HANDLE input, HANDLE stop, ResolverApi resolver_api, HANDLE network, HANDLE profiles)
+        : resolver(resolver_api), input(port.value, input, callback_error), stop(port.value, stop, callback_error),
+          dns(port.value, resolver.event(), callback_error, dns_completion_key) {
         this->stop.arm();
         if (network) {
             this->network = std::make_unique<EventWait>(port.value, network, callback_error, network_completion_key);
             this->network->arm();
         }
+        if (profiles) {
+            this->profiles = std::make_unique<EventWait>(port.value, profiles, callback_error, profile_completion_key);
+            this->profiles->arm();
+        }
     }
     ~Impl() {
-        input.cancel(); stop.cancel();
+        input.cancel(); stop.cancel(); dns.cancel();
         if (network) network->cancel();
+        if (profiles) profiles->cancel();
         // No more callbacks or dequeues can use keys. Closing the port first
         // discards pending removal records before retiring socket handles/keys.
         port.reset(); sockets.clear();
     }
 };
-SocketNotifications::SocketNotifications(HANDLE input, HANDLE stop, ResolverApi resolver_api, HANDLE network)
-    : impl_(std::make_unique<Impl>(input, stop, resolver_api, network)) {}
+SocketNotifications::SocketNotifications(HANDLE input, HANDLE stop, ResolverApi resolver_api, HANDLE network, HANDLE profiles)
+    : impl_(std::make_unique<Impl>(input, stop, resolver_api, network, profiles)) {}
 SocketNotifications::~SocketNotifications() = default;
 Resolver& SocketNotifications::resolver() { return impl_->resolver; }
 SocketNotifications::Registration::Registration(SocketNotifications& owner, Socket socket, short edge_interests) : owner_(owner) {
@@ -129,7 +139,14 @@ SocketNotifications::Registration::Registration(SocketNotifications& owner, Sock
 SocketNotifications::Registration::~Registration() { reset(); }
 void SocketNotifications::Registration::replace(Socket socket, short edge_interests) {
     Registration replacement(owner_, std::move(socket), edge_interests);
-    if (node_) { replacement.node_->callback = node_->callback; replacement.node_->context = node_->context; }
+    if (node_) {
+        replacement.node_->callback = node_->callback; replacement.node_->context = node_->context;
+        if (node_->timer) {
+            replacement.node_->timer = node_->timer;
+            (*replacement.node_->timer)->second = replacement.node_;
+            node_->timer.reset();
+        }
+    }
     std::swap(node_, replacement.node_);
 }
 SOCKET SocketNotifications::Registration::get() const { return node_ ? node_->socket.get() : INVALID_SOCKET; }
@@ -144,11 +161,28 @@ void SocketNotifications::Registration::on_ready(void (*callback)(void*), void* 
     if (node_) { node_->callback = callback; node_->context = context; }
 }
 void SocketNotifications::Registration::activate() { if (node_) owner_.impl_->schedule(*node_); }
+void SocketNotifications::Registration::deadline(uint64_t when) {
+    if (!node_) return;
+    auto& deadlines = owner_.impl_->deadlines;
+    if (node_->timer && (*node_->timer)->first == when) return;
+    if (node_->timer && when != UINT64_MAX) {
+        // Activity can move this on every packet. Reuse its existing tree node
+        // rather than allocating/freeing timer metadata along the data path.
+        auto timer = deadlines.extract(*node_->timer);
+        timer.key() = when;
+        node_->timer = deadlines.insert(std::move(timer));
+        return;
+    }
+    const auto next = when == UINT64_MAX ? std::nullopt : std::optional(deadlines.emplace(when, node_));
+    if (node_->timer) deadlines.erase(*node_->timer);
+    node_->timer = next;
+}
 void SocketNotifications::Registration::reset() noexcept {
     if (node_) owner_.retire(std::exchange(node_, nullptr));
 }
 void SocketNotifications::retire(Node* node) noexcept {
     impl_->cancel(*node);
+    if (node->timer) { impl_->deadlines.erase(*node->timer); node->timer.reset(); }
     if (!node->registered) { impl_->sockets.erase(node->position); return; }
     node->retired = true;
     SOCK_NOTIFY_REGISTRATION removal{node->socket.get(), node, 0, SOCK_NOTIFY_OP_REMOVE, 0, 0};
@@ -159,10 +193,15 @@ void SocketNotifications::retire(Node* node) noexcept {
         impl_->callback_error.store(result ? result : removal.registrationResult);
     }
 }
+void SocketNotifications::wake() noexcept {
+    if (!PostQueuedCompletionStatus(impl_->port.value, 0, 0, nullptr)) impl_->callback_error.store(GetLastError());
+}
 void SocketNotifications::wait(DWORD milliseconds) {
     auto& state = *impl_;
     if (const auto error = state.callback_error.load()) fail("Socket notification completion", error);
     if (state.network) state.network->arm();
+    if (state.profiles) state.profiles->arm();
+    state.dns.arm();
     // Avoid a thread-pool hop when Wintun input became ready after step()'s
     // drain. The wait is still armed if the ring is empty, closing the race.
     if (milliseconds) {
@@ -221,6 +260,8 @@ void SocketNotifications::wait(DWORD milliseconds) {
         const auto& completion = completions[i];
         if (!completion.lpCompletionKey) continue; // Wintun/stop thread-pool notification
         if (completion.lpCompletionKey == network_completion_key) { state.network_changed = true; continue; }
+        if (completion.lpCompletionKey == profile_completion_key) { state.profiles_changed = true; continue; }
+        if (completion.lpCompletionKey == dns_completion_key) { state.resolver.dispatch(); continue; }
         auto* node = reinterpret_cast<Node*>(completion.lpCompletionKey);
         const auto events = SocketNotificationRetrieveEvents(&completions[i]);
         if (events & SOCK_NOTIFY_EVENT_REMOVE) {
@@ -250,8 +291,21 @@ void SocketNotifications::maintenance() noexcept {
 }
 bool SocketNotifications::has_ready() const { return !impl_->ready.empty(); }
 bool SocketNotifications::take_network_change() { return std::exchange(impl_->network_changed, false); }
-void SocketNotifications::dispatch() {
+bool SocketNotifications::take_profile_change() { return std::exchange(impl_->profiles_changed, false); }
+DWORD SocketNotifications::wait_timeout(uint64_t now) const {
+    const auto& state = *impl_;
+    if (!state.ready.empty()) return 0;
+    if (state.deadlines.empty()) return INFINITE;
+    const auto when = state.deadlines.begin()->first;
+    return when <= now ? 0 : static_cast<DWORD>(std::min<uint64_t>(when - now, INFINITE - 1));
+}
+void SocketNotifications::dispatch(uint64_t now) {
     auto& state = *impl_;
+    while (!state.deadlines.empty() && state.deadlines.begin()->first <= now) {
+        auto* node = state.deadlines.begin()->second;
+        state.schedule(*node);
+        state.deadlines.erase(*node->timer); node->timer.reset();
+    }
     state.processing.swap(state.ready);
     for (size_t i = 0; i < state.processing.size(); ++i) {
         if (auto* node = state.processing[i]) { node->queue = Node::Queue::Processing; node->ready_index = i; }

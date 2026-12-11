@@ -1,4 +1,5 @@
 #include "resolver.hpp"
+#include "socket_notifications.hpp"
 #include <functional>
 #include <thread>
 
@@ -132,6 +133,44 @@ void test_resolver(const std::function<void(bool, const char*)>& check) {
         }
         completion.join();
         check(fake.cancels == 1 && !fake.completion, "resolver teardown joins detached cancellation before Winsock cleanup");
+    }
+    {
+        FakeDns fake;
+        struct Events {
+            HANDLE input = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            ~Events() { CloseHandle(input); CloseHandle(stop); }
+        } events;
+        check(events.input && events.stop, "create isolated DNS completion events");
+        ws::SocketNotifications notifications(events.input, events.stop, fake.api());
+        CompleteOnExit complete_on_exit{fake};
+        ws::SocketNotifications::Registration owner(notifications);
+        unsigned calls = 0;
+        owner.on_ready([](void* arg) { ++*static_cast<unsigned*>(arg); }, &calls);
+        auto request = notifications.resolver().start("relay.invalid", 53, ws::now_ms() + 15000);
+        request->on_ready([](void* arg) { static_cast<ws::SocketNotifications::Registration*>(arg)->activate(); }, &owner);
+        std::jthread complete([&] { Sleep(50); fake.finish(); });
+        const auto before = ws::now_ms();
+        notifications.wait(5000);
+        check(ws::now_ms() - before < 2000 && notifications.has_ready() && calls == 0,
+            "native DNS completion wakes blocked IOCP and only queues the owner, without polling or off-thread flow access");
+        notifications.dispatch();
+        check(calls == 1 && request->poll() == ws::Endpoint{address, 53},
+            "DNS owner consumes its completed result on the event-loop thread");
+        complete.join();
+        notifications.wait(0); notifications.dispatch();
+        check(calls == 1, "a DNS completion callback is consumed only once");
+    }
+    {
+        FakeDns fake;
+        ws::Resolver resolver(fake.api());
+        CompleteOnExit complete_on_exit{fake};
+        unsigned calls = 0;
+        auto request = resolver.start("relay.invalid", 53, ws::now_ms() + 15000);
+        request->on_ready([](void* arg) { ++*static_cast<unsigned*>(arg); }, &calls);
+        request.reset(); fake.finish(WSA_OPERATION_ABORTED);
+        resolver.dispatch();
+        check(calls == 0, "retiring a pending request cancels its queued DNS wake callback");
     }
     {
         FakeDns fake;

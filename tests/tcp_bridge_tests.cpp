@@ -203,6 +203,20 @@ struct Fixture {
     }
     void connect() { client.start(); until([&] { return proxy.stage == 2 && bridge.metrics().tcp_connected == 1; }); }
 };
+void test_empty_idle() {
+    ws::tcp_test_clock = 1000;
+    Fixture fixture(false, false);
+    fixture.bridge.step();
+    check(fixture.bridge.wait_timeout() == INFINITE,
+        "fresh bridge has no recurring maintenance, ND or empty reassembly timers");
+    ws::tcp_test_clock += 3600000;
+    fixture.bridge.step();
+    check(fixture.bridge.wait_timeout() == INFINITE && fixture.bridge.metrics().packets_in == 0 &&
+        fixture.bridge.metrics().packets_out == 0, "an hour of empty bridge time creates no background work");
+    fixture.bridge.set_outbound(std::nullopt); fixture.bridge.step();
+    check(fixture.bridge.wait_timeout() == INFINITE,
+        "an unavailable network waits for a native event rather than retrying or probing");
+}
 enum class Activity { Progress, Idle, DuplicateAck };
 void test_idle_activity(bool transport6, bool target6, Activity activity) {
     constexpr uint64_t start = 1000;
@@ -253,6 +267,7 @@ void test_idle_activity(bool transport6, bool target6, Activity activity) {
 int main() {
     try {
         ws::set_logging_enabled(false); ws::Winsock winsock;
+        test_empty_idle();
         for (const bool transport6 : {false, true}) for (const bool target6 : {false, true}) {
             test_idle_activity(transport6, target6, Activity::Progress);
             test_idle_activity(transport6, target6, Activity::Idle);

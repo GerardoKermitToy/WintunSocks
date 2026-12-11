@@ -322,9 +322,17 @@ void test_notification_storage() {
     unsigned calls = 0;
     const auto ready = +[](void* context) { ++*static_cast<unsigned*>(context); };
     anchor.on_ready(ready, &calls); anchor.watch(POLLWRNORM);
+    const auto idle_deadline = ws::now_ms() + 60000;
+    anchor.deadline(idle_deadline);
+    {
+        allocations::Fail fail(0);
+        anchor.deadline(idle_deadline + 60000);
+    }
+    check(notifications.wait_timeout() > 110000, "activity reschedules a timer without allocating another tree node");
     for (unsigned i = 0; i < count; ++i) {
         auto socket = std::make_unique<Registration>(notifications, datagram_socket());
         socket->on_ready(ready, &calls); socket->watch(POLLWRNORM); socket->activate();
+        socket->deadline(idle_deadline + i);
         retired.push_back(socket->get()); temporary.push_back(std::move(socket));
     }
     notifications.wait(0); notifications.dispatch();

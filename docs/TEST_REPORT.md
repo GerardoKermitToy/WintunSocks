@@ -12,6 +12,47 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
+## Event-driven idle without periodic sweeps (2026-12-11)
+
+Removed the blanket 250 ms bridge wake/all-flow sweep and once-per-second
+NetworkList COM enumeration. An empty bridge now returns `INFINITE` for its IOCP
+wait. DNS completions and NetworkList registry changes wake the loop through
+joined thread-pool event waits. Ordered one-shot registration deadlines handle
+handshake/idle expiry; only actual lwIP allocation failures schedule retries.
+Activity reschedules existing deadline-tree nodes without allocating replacements.
+The generated lwIP timer adaptation leaves TCP timers active for active/TIME_WAIT
+PCBs, arms reassembly only for incomplete datagrams, and omits the unused ND timer.
+The pinned upstream submodule and Wintun DLL/driver are unchanged.
+
+Final Release and Debug builds passed **10/10 CTest suites each** (21.56 s and
+21.63 s). New regressions cover indefinite empty/outage waits, per-owner deadlines,
+activity rescheduling/cancellation/retirement/socket replacement, DNS and profile
+completion wakes, UDP idle expiry without ICMP, and demand-driven fragment timers.
+Allocation accounting also checks timer-node reclamation and allocation-free
+rescheduling. All **11** offline local-fixture helper tests passed.
+
+Two focused elevated `tests/local_proxy.py` runs completed serially, with four
+flows per protocol, 64 KiB TCP per family and two UDP rounds:
+
+- Numeric IPv4 loopback proxy, three 8-second idle intervals:
+  `build/local-proxy-20261211-111001-event-idle/`.
+- Final rebuilt binary with `localhost` proxy transport (per-connection system
+  resolution), three 5-second idle intervals:
+  `build/local-proxy-20261211-111913-event-idle-final/`.
+
+For both runs, process CPU counters reported **0.0 seconds incremental CPU** in
+empty, loaded and post-warmup idle intervals. These are short, counter-resolution-
+limited observations, not proof of zero execution under every workload or Windows
+notification pattern. No CPU sampling trace or comparative throughput benchmark
+was collected. TCP protocol timers remain legitimate with open PCB state.
+
+Both runs passed real IPv4/IPv6 TCP/UDP reflection, half-close, queued UDP bursts,
+ICMP delivery on association failure, graceful exit and silent stdout/stderr.
+Temporary adapters and named events were removed; NetworkList keys/values matched
+the initial snapshots, with unrelated entries unchanged. No preferred-default
+routing or remote targets were used. Final silent Release executable SHA-256:
+`3ca71d0fb93728525aa5c317edf3d96cb121686132b1936b7cf782479dc287d3`.
+
 ## Startup without synthetic postcondition gates (2026-12-11)
 
 Removed the fatal before/after default-route snapshot comparison, diagnostic

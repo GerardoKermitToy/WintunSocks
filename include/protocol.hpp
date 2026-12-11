@@ -35,6 +35,7 @@ public:
     };
     Result inspect(std::span<const uint8_t> packet, uint64_t now);
     size_t expire(uint64_t now);
+    uint64_t deadline() const { return next_expiration_; }
 };
 uint16_t transport_checksum(uint32_t source, uint32_t destination, uint8_t protocol, std::span<const uint8_t> data);
 uint16_t transport_checksum(const Endpoint& source, const Endpoint& destination, uint8_t protocol, std::span<const uint8_t> data);

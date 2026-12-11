@@ -19,6 +19,7 @@ extern "C" {
 #include "lwip/pbuf.h"
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
+#include "lwip_timers.h"
 }
 #include <algorithm>
 #include <array>
@@ -64,6 +65,7 @@ struct Bridge::Impl {
         Bytes to_client;
         size_t client_offset = 0, index = 0;
         bool client_fin = false, proxy_fin = false, sent_fin = false, shutdown_sent = false, logged = false, dead = false;
+        bool allocation_retry = false;
         uint64_t activity = now_ms();
         TcpFlow(Impl& owner, tcp_pcb* pcb);
         ~TcpFlow();
@@ -138,7 +140,6 @@ struct Bridge::Impl {
     std::array<uint8_t, 65535> packet_buffer; // shared by serialized TCP/UDP callbacks
     Bytes udp_send_buffer; // reusable contiguous Winsock fast-send buffer
     bool work_remaining = false, network_available = true;
-    uint64_t next_maintenance = 0;
     netif interface{};
     tcp_pcb* listener = nullptr;
     udp_pcb* udp_listener = nullptr;
@@ -150,7 +151,8 @@ struct Bridge::Impl {
     IcmpRateLimiter icmp_limit;
     Metrics stats;
     std::string fatal;
-    Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network, ResolverApi resolver_api);
+    Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network,
+        ResolverApi resolver_api, HANDLE profiles);
     ~Impl();
     static err_t output(netif* iface, pbuf* packet, const ip4_addr_t*);
     static err_t output6(netif* iface, pbuf* packet, const ip6_addr_t*);
@@ -163,8 +165,9 @@ struct Bridge::Impl {
     void udp_service(UdpFlow& flow, short control_events, short socket_events);
     void step();
 };
-Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network, ResolverApi resolver_api)
-    : adapter(adapter), proxy(proxy), outbound(outbound), notifications(adapter.read_event(), stop, resolver_api, network) {
+Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network,
+        ResolverApi resolver_api, HANDLE profiles)
+    : adapter(adapter), proxy(proxy), outbound(outbound), notifications(adapter.read_event(), stop, resolver_api, network, profiles) {
     lwip_init();
     ip4_addr_t address{adapter.address}, mask{htonl(prefix_mask(Adapter::ipv4_prefix_length))}, gateway{};
     if (!netif_add(&interface, &address, &mask, &gateway, this, [](netif* iface) -> err_t {
@@ -202,6 +205,7 @@ Bridge::Impl::~Impl() {
     if (listener) tcp_close(listener);
     if (udp_listener) udp_remove(udp_listener);
     netif_remove(&interface);
+    ws_lwip_sync_timeouts();
 }
 err_t Bridge::Impl::output(netif* iface, pbuf* packet, const ip4_addr_t*) {
     auto& owner = *static_cast<Impl*>(iface->state);
@@ -255,13 +259,20 @@ void Bridge::Impl::TcpFlow::dispatch(void* arg) {
     auto& flow = *static_cast<TcpFlow*>(arg);
     flow.service(flow.upstream.take_events());
     flow.upstream.watch(flow.interests());
-    if (!flow.dead) return;
+    if (!flow.dead) {
+        flow.to_proxy.compact();
+        auto deadline = std::min(flow.activity + tcp_idle_ms + 1, flow.upstream.deadline());
+        if (flow.allocation_retry) deadline = std::min(deadline, now_ms() + 250);
+        flow.upstream.wake_at(deadline);
+        return;
+    }
     auto& owner = flow.owner;
     const auto index = flow.index;
     if (index + 1 != owner.tcp.size()) {
         std::swap(owner.tcp[index], owner.tcp.back()); owner.tcp[index]->index = index;
     }
     owner.tcp.pop_back(); // no flow/key access after deleting the owning flow
+    compact_vector(owner.tcp);
 }
 void Bridge::Impl::TcpFlow::error(void* arg, err_t error) {
     if (!arg) return;
@@ -294,6 +305,7 @@ short Bridge::Impl::TcpFlow::interests() const {
 }
 void Bridge::Impl::TcpFlow::service(short events) {
     if (dead || !pcb) return;
+    allocation_retry = false;
     upstream.advance(events);
     if (upstream.failed()) { abort(upstream.error()); return; }
     if (now_ms() - activity > tcp_idle_ms) { abort("idle timeout"); return; }
@@ -330,7 +342,7 @@ void Bridge::Impl::TcpFlow::service(short events) {
                 const auto size = static_cast<u16_t>(std::min<size_t>(to_client.size() - client_offset, tcp_sndbuf(pcb)));
                 if (!size) break;
                 const auto error = tcp_write(pcb, to_client.data() + client_offset, size, TCP_WRITE_FLAG_COPY);
-                if (error == ERR_MEM) break;
+                if (error == ERR_MEM) { allocation_retry = true; break; }
                 if (error != ERR_OK) throw std::runtime_error("lwIP tcp_write failed");
                 client_offset += size;
                 owner.stats.tcp_down += size; if (target.ipv6) owner.stats.tcp6_down += size; wrote = true;
@@ -350,7 +362,7 @@ void Bridge::Impl::TcpFlow::service(short events) {
             // Normally copy straight into lwIP, not stack -> vector -> lwIP.
             // Only its transient ERR_MEM case needs an owned retry buffer.
             const auto error = tcp_write(pcb, bytes.data(), static_cast<u16_t>(n), TCP_WRITE_FLAG_COPY);
-            if (error == ERR_MEM) { to_client.assign(bytes.begin(), bytes.begin() + n); break; }
+            if (error == ERR_MEM) { to_client.assign(bytes.begin(), bytes.begin() + n); allocation_retry = true; break; }
             if (error != ERR_OK) throw std::runtime_error("lwIP tcp_write failed");
             owner.stats.tcp_down += n; if (target.ipv6) owner.stats.tcp6_down += n; wrote = true;
         }
@@ -358,14 +370,18 @@ void Bridge::Impl::TcpFlow::service(short events) {
         if (proxy_fin && to_client.empty() && !sent_fin) {
             const auto error = tcp_shutdown(pcb, 0, 1);
             if (error == ERR_OK) { sent_fin = true; tcp_output(pcb); }
-            else if (error != ERR_MEM) throw std::runtime_error("lwIP half-close failed");
+            else if (error == ERR_MEM) allocation_retry = true;
+            else throw std::runtime_error("lwIP half-close failed");
         }
         if (client_fin && proxy_fin && to_proxy.empty() && to_client.empty() && sent_fin) {
             // Closing transfers PCB ownership back to lwIP, including TIME_WAIT.
             tcp_recv(pcb, nullptr); tcp_sent(pcb, nullptr); tcp_err(pcb, nullptr); tcp_arg(pcb, nullptr);
             const auto error = tcp_close(pcb);
             if (error == ERR_OK) { pcb = nullptr; dead = true; }
-            else { tcp_arg(pcb, this); tcp_err(pcb, TcpFlow::error); tcp_recv(pcb, receive); tcp_sent(pcb, sent); }
+            else {
+                allocation_retry = true;
+                tcp_arg(pcb, this); tcp_err(pcb, TcpFlow::error); tcp_recv(pcb, receive); tcp_sent(pcb, sent);
+            }
         }
     } catch (const std::exception& e) { abort(e.what()); }
 }
@@ -395,9 +411,14 @@ void Bridge::Impl::UdpFlow::dispatch(void* arg) {
     owner.udp_service(flow, control, datagram);
     if (flow.dead) {
         owner.udp.erase(owner.udp.find(UdpKey{flow.source, flow.target}));
+        compact_hash(owner.udp);
         return;
     }
     flow.control.watch(flow.control.interests());
+    flow.pending.compact();
+    auto deadline = std::min(flow.activity + udp_idle_ms + 1, flow.control.deadline());
+    if (!flow.replies.empty()) deadline = std::min(deadline, flow.replies.front().resolution->deadline());
+    flow.control.wake_at(deadline);
     // Datagram edges stay registered from socket creation through retirement.
     // Sends always try first; receive readiness survives fairness batches.
 }
@@ -445,6 +466,9 @@ void Bridge::Impl::queue_udp(Endpoint source, Endpoint target, std::span<const u
             if (sent != SOCKET_ERROR) {
                 if (sent != static_cast<int>(udp_send_buffer.size())) throw std::runtime_error("Partial UDP send");
                 ++stats.udp_up; if (target.ipv6) ++stats.udp6_up;
+                auto deadline = flow->activity + udp_idle_ms + 1;
+                if (!flow->replies.empty()) deadline = std::min(deadline, flow->replies.front().resolution->deadline());
+                flow->control.wake_at(deadline);
                 return;
             }
             if (!would_block()) socket_fail("send(UDP relay)");
@@ -530,8 +554,8 @@ void Bridge::Impl::udp_service(UdpFlow& flow, short control_events, short socket
             flow.pending.pop_front(); ++stats.udp_up; if (flow.target.ipv6) ++stats.udp6_up; flow.activity = now_ms();
         }
         if (!flow.pending.empty() && !send_blocked) { work_remaining = true; flow.control.activate(); }
-        // Pending ATYP=3 replies own their payloads. Poll only on this event-loop
-        // thread; DNS errors/timeouts drop the individual reply, not the relay.
+        // Pending ATYP=3 replies own their payloads. Consume DNS completions on
+        // this event-loop thread; failure drops the reply, not the relay.
         int resolved = 0;
         while (resolved < 16 && !flow.replies.empty()) {
             auto& reply = flow.replies.front();
@@ -560,6 +584,7 @@ void Bridge::Impl::udp_service(UdpFlow& flow, short control_events, short socket
                     reply.payload.assign(packet->payload.begin(), packet->payload.end());
                     reply.resolution = notifications.resolver().start(packet->host, packet->endpoint.port,
                         now_ms() + 15000, flow.source.ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM);
+                    reply.resolution->on_ready([](void* arg) { static_cast<UdpFlow*>(arg)->control.activate(); }, &flow);
                     flow.replies.push_back(std::move(reply));
                     flow.control.activate();
                 } catch (const std::exception& e) {
@@ -620,27 +645,20 @@ void Bridge::Impl::step() {
         }
     }
     sys_check_timeouts();
-    const auto now = now_ms();
-    const bool maintenance = now >= next_maintenance;
-    if (maintenance) {
-        next_maintenance = now + 250;
-        for (auto& flow : tcp) { flow->to_proxy.compact(); flow->upstream.activate(); }
-        for (auto& flow : udp) { flow->pending.compact(); flow->control.activate(); }
-    }
-    notifications.dispatch();
-    if (maintenance) {
-        // Preserve flow addresses and TCP indices while releasing old peaks.
-        compact_vector(tcp); compact_hash(udp); notifications.maintenance();
-    }
+    notifications.dispatch(now_ms());
+    notifications.maintenance();
+    ws_lwip_sync_timeouts();
     // Keep draining actual progress before arming a thread-pool input wait.
     // Stop as soon as an iteration has no work: this is not an idle spin loop.
     work_remaining = work_remaining || stats.packets_in != received_before || stats.packets_out != sent_before;
     if (!fatal.empty()) throw std::runtime_error(fatal);
 }
-Bridge::Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network, ResolverApi resolver_api)
-    : impl_(std::make_unique<Impl>(adapter, proxy, outbound, stop, network, resolver_api)) {}
+Bridge::Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbound, HANDLE stop, HANDLE network,
+        ResolverApi resolver_api, HANDLE profiles)
+    : impl_(std::make_unique<Impl>(adapter, proxy, outbound, stop, network, resolver_api, profiles)) {}
 Bridge::~Bridge() = default;
 bool Bridge::take_network_change() { return impl_->notifications.take_network_change(); }
+bool Bridge::take_profile_change() { return impl_->notifications.take_profile_change(); }
 bool Bridge::set_outbound(const std::optional<Outbound>& outbound) {
     auto& state = *impl_;
     if (outbound && state.network_available && same_outbound_path(state.outbound, *outbound)) {
@@ -654,15 +672,21 @@ bool Bridge::set_outbound(const std::optional<Outbound>& outbound) {
         try { state.fail_udp(*flow, "outbound network changed"); } catch (...) {}
     }
     state.udp.clear(); // never replay queued datagrams on another association
+    compact_vector(state.tcp); compact_hash(state.udp);
     if (outbound) { state.outbound = *outbound; state.network_available = true; }
     return true;
 }
 void Bridge::wait(DWORD milliseconds) { impl_->notifications.wait(milliseconds); }
+void Bridge::wake() noexcept { impl_->notifications.wake(); }
 DWORD Bridge::wait_timeout() const {
     if (impl_->work_remaining || impl_->notifications.has_ready()) return 0;
-    // Socket and Wintun events wake immediately. The timer serves only lwIP
-    // deadlines/retry work; 250 ms also bounds the housekeeping cadence.
-    return static_cast<DWORD>(std::min<u32_t>(250, sys_timeouts_sleeptime()));
+    // No blanket cadence: wait for actual protocol/operation deadlines. With
+    // empty flow/fragment state, IOCP sleeps indefinitely until an event arrives.
+    auto timeout = std::min<DWORD>(impl_->notifications.wait_timeout(now_ms()), sys_timeouts_sleeptime());
+    const auto expires = impl_->ipv6_packets.deadline(), now = now_ms();
+    if (expires != UINT64_MAX)
+        timeout = std::min(timeout, expires <= now ? 0 : static_cast<DWORD>(std::min<uint64_t>(expires - now, INFINITE - 1)));
+    return timeout;
 }
 void Bridge::step() { impl_->step(); }
 const Metrics& Bridge::metrics() const { return impl_->stats; }

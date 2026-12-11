@@ -111,6 +111,22 @@ hardening succeeded or that the SOCKS server is reachable. Only routes created
 by this instance enter its cleanup journal; a pre-existing matching Wintun
 default is left unmanaged instead of aborting startup.
 
+## Idle behavior
+
+After setup, an empty bridge waits indefinitely for actual IOCP events. There is
+no periodic adapter/profile verification, route probing, DNS polling or 250 ms
+all-flow sweep. NetworkList tracking uses `RegNotifyChangeKeyValue` on its registry
+subtree; only a real change schedules an ownership capture on the main thread.
+The watch is rearmed before capture so concurrent changes remain observable.
+Failure of this optional watch warns rather than preventing adapter startup;
+forced startup/teardown ownership captures remain subject to the original safety
+checks. A final capture happens before adapter removal, not as a background timer.
+
+Flow idle/handshake deadlines, actual allocation retries, pending fragment expiry
+and lwIP TCP/reassembly work still have real timeouts. The requested `--run-seconds`
+limit and live self-test completion also wake the loop. Eliminating empty-state
+polling does not disable retransmission, delayed ACKs, TIME_WAIT or cancellation.
+
 ## Socket binding
 
 By default, adapter addresses use `SkipAsSource=true`. Selecting the interface

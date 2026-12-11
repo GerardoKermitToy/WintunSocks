@@ -6,6 +6,7 @@ SocksStream::SocksStream(const ProxyConfig& config, const Outbound& outbound, En
     if (config_.resolve_each_connection) {
         state_ = State::ResolvingProxy;
         resolution_ = resolver_.start(config_.host, config_.port, deadline_);
+        resolution_->on_ready([](void* arg) { static_cast<SocksStream*>(arg)->activate(); }, this);
         advance(0); // Numeric/cached results may complete immediately.
         if (failed()) throw std::runtime_error(error_); // No dispatch callback is installed yet.
     } else {
@@ -133,6 +134,7 @@ void SocksStream::advance(short events) {
                     relay_ = bound.endpoint;
                     if (!bound.host.empty()) {
                         resolution_ = resolver_.start(bound.host, relay_.port, deadline_, AF_UNSPEC, SOCK_DGRAM);
+                        resolution_->on_ready([](void* arg) { static_cast<SocksStream*>(arg)->activate(); }, this);
                         state_ = State::ResolvingRelay;
                     }
                 }

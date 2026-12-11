@@ -33,11 +33,13 @@ public:
     void watch(short interests) { socket_.watch(interests); }
     void on_ready(void (*callback)(void*), void* context) { socket_.on_ready(callback, context); }
     void activate() { socket_.activate(); }
+    void wake_at(uint64_t deadline) { socket_.deadline(deadline); }
     SOCKET socket() const { return socket_.get(); }
     short interests() const;
     void advance(short events);
     bool ready() const { return state_ == State::Ready; }
     bool failed() const { return state_ == State::Failed; }
+    uint64_t deadline() const { return ready() || failed() ? UINT64_MAX : deadline_; }
     const std::string& error() const { return error_; }
     Endpoint relay() const { return relay_; }
     const Outbound& outbound() const { return outbound_; }

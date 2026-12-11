@@ -10,8 +10,9 @@
 ## Scope
 
 The runtime target is the current Windows 11 release. The application remains
-single-threaded with respect to lwIP and flow state. These changes do not modify
-the lwIP submodule, its port/options, or `cmake/lwip.cmake`.
+single-threaded with respect to lwIP and flow state. The pinned lwIP submodule
+remains unchanged; `cmake/lwip.cmake` generates private-stack adaptations, including
+demand-driven reassembly timers.
 
 There are no new limits on flows, queued bytes, packets, IPv6 fragment identities
 or total memory. Protocol windows, wire/API integer ranges, socket/OS buffers,
@@ -26,10 +27,21 @@ this is not a guarantee of infinite resources.
   and thread-pool notifications for Wintun input and stop events. Only the main
   thread accesses lwIP or flow data.
 - Ready registrations and changed interests enter deduplicated work queues.
-  Ordinary traffic does not service every idle flow. A maintenance pass, at most
-  every 250 ms while idle, handles deadlines and retryable allocations. The
+  Ordinary traffic does not service every idle flow. Ordered, one-shot deadlines
+  activate only the flow whose handshake, idle expiry or allocation retry is due;
+  there is no recurring 250 ms all-flow maintenance pass. An allocation retry is
+  scheduled only after an actual transient lwIP allocation failure. The
   post-progress drain pass is retained: removing it did not give a balanced CPU
   improvement on the new host.
+- With no flows, pending fragments or other operation deadlines, the main thread
+  waits indefinitely on the IOCP. DNS completions and NetworkList registry changes
+  signal events instead of periodic DNS polling and once-per-second COM scans.
+  The private lwIP stack runs TCP timers only while it owns active/TIME_WAIT PCBs,
+  and IP reassembly timers only while it owns incomplete datagrams. It needs no
+  IPv6 neighbor-discovery timer on its raw TUN netif. Real traffic, stop events,
+  network notifications, requested run limits and live-test completion still wake
+  the loop. Open TCP state and pending fragments can require protocol timers even
+  without new application payload; this is not a promise of zero CPU in that state.
 - TCP uses one-shot, level-triggered notifications so buffered data remains
   observable after lwIP backpressure. UDP uses persistent edges installed before
   the first send, avoiding both repeated registrations and a fast-reply race.
@@ -62,9 +74,10 @@ this is not a guarantee of infinite resources.
   a reclamation threshold, not a live-element quota. Vector
   compaction leaves room for regrowth and preserves indices; hash compaction
   transfers nodes into a preallocated smaller table because MSVC `rehash()` does
-  not shrink. Live flow addresses and completion keys stay stable. Flow/IOCP
-  tables and DNS weak-reference registries are maintained on the existing
-  250 ms pass; fragment buckets are reclaimed after expiration. UDP deque blocks
+  not shrink. Live flow addresses and completion keys stay stable. Flow tables
+  compact after retirement; queue metadata and IOCP scratch storage compact after
+  actual dispatch work, and DNS weak references after completions/retirement.
+  Fragment buckets are reclaimed after expiration. UDP deque blocks
   are reclaimed after large queues drain/subside, and consumed TCP pointer
   metadata is released without copying payloads. Failed optional compaction
   leaves live data owned and can be retried. `FormatMessage` output is RAII-owned

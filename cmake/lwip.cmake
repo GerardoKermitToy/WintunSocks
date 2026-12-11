@@ -80,6 +80,10 @@ foreach(family IN ITEMS 4 6)
   endif()
   file(READ "${LWIP_ROOT}/src/core/ipv${family}/ip${family}_frag.c" reassembly)
   replace_once(reassembly "static u16_t ${counter};" "static size_t ${counter};")
+  # Expose only whether timer-owned state exists, not its contents. Keep the
+  # upstream submodule untouched, as with the other private adaptations.
+  replace_once(reassembly "static size_t ${counter};"
+    "static size_t ${counter};\nint ws_ip${family}_reassembly_pending(void) { return reassdatagrams != NULL; }")
   replace_once(reassembly
     "if ((${counter} + clen) > IP_REASS_MAX_PBUFS) {"
     "if (IP_REASS_MAX_PBUFS != 0 && (${counter} + clen) > IP_REASS_MAX_PBUFS) {")
@@ -132,11 +136,54 @@ foreach(family IN ITEMS 4 6)
   endif()
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip${family}_frag.c" "${reassembly}")
 endforeach()
+# All enabled non-TCP cyclic timers are either reassembly or ND. ND is unused
+# on the raw TUN netif (no input ICMPv6/neighbor cache/autoconfiguration). Arm
+# reassembly only while it owns fragments, and cancel it immediately when empty.
+file(READ "${LWIP_ROOT}/src/core/timeouts.c" timeouts)
+replace_once(timeouts [=[void sys_timeouts_init(void)
+{
+  size_t i;
+  /* tcp_tmr() at index 0 is started on demand */
+  for (i = (LWIP_TCP ? 1 : 0); i < LWIP_ARRAYSIZE(lwip_cyclic_timers); i++) {
+    /* we have to cast via size_t to get rid of const warning
+      (this is OK as cyclic_timer() casts back to const* */
+    sys_timeout(lwip_cyclic_timers[i].interval_ms, lwip_cyclic_timer, LWIP_CONST_CAST(void *, &lwip_cyclic_timers[i]));
+  }
+}]=] [=[void sys_timeouts_init(void)
+{
+  /* Private TUN stack: all timers start on demand. */
+}
+
+extern int ws_ip4_reassembly_pending(void);
+extern int ws_ip6_reassembly_pending(void);
+
+void ws_lwip_sync_timeouts(void)
+{
+  static int armed[LWIP_ARRAYSIZE(lwip_cyclic_timers)];
+  size_t i;
+  if (tcpip_tcp_timer_active && !tcp_active_pcbs && !tcp_tw_pcbs) {
+    sys_untimeout(tcpip_tcp_timer, NULL);
+    tcpip_tcp_timer_active = 0;
+  }
+  for (i = 1; i < LWIP_ARRAYSIZE(lwip_cyclic_timers); ++i) {
+    const struct lwip_cyclic_timer *cyclic = &lwip_cyclic_timers[i];
+    int needed = (cyclic->handler == ip_reass_tmr && ws_ip4_reassembly_pending()) ||
+                 (cyclic->handler == ip6_reass_tmr && ws_ip6_reassembly_pending());
+    if (needed && !armed[i]) {
+      sys_timeout(cyclic->interval_ms, lwip_cyclic_timer, LWIP_CONST_CAST(void *, cyclic));
+    } else if (!needed && armed[i]) {
+      sys_untimeout(lwip_cyclic_timer, LWIP_CONST_CAST(void *, cyclic));
+    }
+    armed[i] = needed;
+  }
+}]=])
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/timeouts.c" "${timeouts}")
 set(lwip_sources
   init.c def.c inet_chksum.c ip.c mem.c memp.c netif.c pbuf.c
-  timeouts.c tcp.c tcp_out.c)
+  tcp.c tcp_out.c)
 list(TRANSFORM lwip_sources PREPEND "${LWIP_ROOT}/src/core/")
 add_library(lwip STATIC ${lwip_sources}
+  "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/timeouts.c"
   "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip4.c"
   "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/tcp_in.c"
   "${CMAKE_CURRENT_BINARY_DIR}/lwip-transparent/ip6.c"

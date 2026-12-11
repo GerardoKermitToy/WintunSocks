@@ -12,7 +12,9 @@ struct ResolverApi {
 };
 class Resolver {
     struct Query;
+    struct Signal;
     ResolverApi api_;
+    std::shared_ptr<Signal> signal_;
     std::vector<std::weak_ptr<Query>> queries_;
 public:
     class Request {
@@ -28,8 +30,12 @@ public:
         std::optional<std::vector<Endpoint>> poll_all(uint64_t now = now_ms());
         // Startup only: interruptible wait before any Wintun routing is installed.
         std::vector<Endpoint> wait(HANDLE stop = nullptr);
+        uint64_t deadline() const;
+        // Runs on dispatch(), never on the native callback thread. Only enqueue
+        // the owner's ready registration here; do not start/destroy requests.
+        void on_ready(void (*callback)(void*), void* context);
     };
-    explicit Resolver(ResolverApi api = {}) : api_(api) {}
+    explicit Resolver(ResolverApi api = {});
     ~Resolver();
     Resolver(const Resolver&) = delete;
     Resolver& operator=(const Resolver&) = delete;
@@ -37,8 +43,11 @@ public:
     // path; the resolver joins outstanding cancellations before WSACleanup.
     std::unique_ptr<Request> start(std::string_view host, uint16_t port, uint64_t deadline,
         int family = AF_UNSPEC, int type = SOCK_STREAM);
-    // Event-loop maintenance: reclaim expired weak references even if no new
-    // queries start. Pending cancellations remain pinned through completion.
+    HANDLE event() const;
+    // Consume native completions only after the event wakes the IOCP.
+    void dispatch();
+    // Reclaim expired weak references after completion/retirement, not a timer.
+    // Pending cancellations remain pinned through completion.
     void collect() noexcept;
 };
 }

@@ -146,6 +146,7 @@ public:
     void commit_send(std::span<uint8_t> packet);
     // Low-priority mode only; keep new active defaults ahead of Wintun.
     void raise_interface_metric(ULONG metric);
+    HANDLE profiles_event() const { return profiles_.event(); }
     void track_network_profiles() { profiles_.capture(luid); }
 };
 class Routes {
