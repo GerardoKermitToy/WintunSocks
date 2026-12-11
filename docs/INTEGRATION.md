@@ -311,8 +311,12 @@ same handle. `OpenEventW` cannot open a nonexistent object: use
 `CreateEventW(nullptr, TRUE, FALSE, name)` or `CreateEventExW` first. Late
 wait-only observers need `SYNCHRONIZE` access. All creators must use manual-reset
 events with a DACL permitting the application to modify them. The application
-does not broaden permissions or change the existing event type. Observers must
-not set/reset the event during an active run.
+does not broaden permissions or change the existing event type. Newly created
+application-owned events grant full access only to SYSTEM, the built-in
+Administrators group and the object owner, independently of the creator's
+default DACL. This also permits elevated administrators to observe and stop a
+SYSTEM-launched instance. Observers must not set/reset `Completed` during an
+active run.
 
 After acquiring the instance mutex, the application creates/opens both events
 and resets signals left by an earlier run. `Completed` is set explicitly only
@@ -353,8 +357,10 @@ and `CloseHandle`. Opening the event alone does not stop the application.
 A controller may also pre-create a manual-reset event. Stop signals sent before
 the new instance claims the adapter are discarded during that claim; signals
 afterward cancel setup and normal operation. To stop a fully initialized run,
-wait for `Completed` first. The default DACL is not relaxed; the controller
-usually also needs elevation.
+wait for `Completed` first. Use an elevated controller: application-created
+events explicitly allow SYSTEM, Administrators and the owner, not ordinary users.
+Pre-created events retain their original DACL; their creator must grant the
+application and intended controllers the necessary access.
 
 For an unauthenticated IPv4 instance for `127.0.0.1:1080`:
 

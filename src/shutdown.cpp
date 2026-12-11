@@ -1,4 +1,5 @@
 #include "shutdown.hpp"
+#include <sddl.h>
 #include <algorithm>
 #include <atomic>
 #include <limits>
@@ -16,9 +17,18 @@ class Event {
     bool existing_ = false;
 public:
     explicit Event(const wchar_t* name = nullptr) {
-        // Existing observer-created events are intentional. Request only the
-        // rights needed to reset/signal them and register the stop wait.
-        handle_ = CreateEventExW(nullptr, name, CREATE_EVENT_MANUAL_RESET,
+        // SYSTEM/service default DACLs need not let another administrator set
+        // the event. Give only SYSTEM, Administrators and the owner full access
+        // to newly created named events. Windows ignores these attributes for
+        // existing events, preserving observer-chosen permissions on reuse.
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (name && !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+            fail("Create shutdown event security descriptor");
+        std::unique_ptr<void, decltype(&LocalFree)> security(descriptor, LocalFree);
+        SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+        // Request only reset/signal/wait rights, including for pre-created events.
+        handle_ = CreateEventExW(name ? &attributes : nullptr, name, CREATE_EVENT_MANUAL_RESET,
             EVENT_MODIFY_STATE | SYNCHRONIZE);
         const auto error = GetLastError();
         if (!handle_) fail("CreateEvent(shutdown)", error);

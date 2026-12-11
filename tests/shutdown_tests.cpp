@@ -1,4 +1,6 @@
 #include "shutdown.hpp"
+#include <aclapi.h>
+#include <sddl.h>
 #include <atomic>
 #include <iostream>
 #include <memory>
@@ -57,6 +59,105 @@ void test_notification(LPARAM flags) {
     check(!IsWindow(hwnd), "notification thread and window are removed");
 }
 using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+using LocalMemory = std::unique_ptr<void, decltype(&LocalFree)>;
+LocalMemory security_descriptor(const wchar_t* sddl) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, nullptr))
+        ws::fail("Convert shutdown test security descriptor");
+    return LocalMemory(descriptor, LocalFree);
+}
+LocalMemory event_security(const std::wstring& name) {
+    Handle event(OpenEventW(READ_CONTROL, FALSE, name.c_str()), CloseHandle);
+    if (!event) ws::fail("Open shutdown test event security");
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const auto error = GetSecurityInfo(event.get(), SE_KERNEL_OBJECT,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, nullptr, nullptr, &descriptor);
+    if (error) ws::fail("Read shutdown test event security", error);
+    return LocalMemory(descriptor, LocalFree);
+}
+PACL descriptor_dacl(PSECURITY_DESCRIPTOR descriptor) {
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL acl = nullptr;
+    if (!GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted))
+        ws::fail("Read shutdown test DACL");
+    check(present && acl, "control events have an explicit non-null DACL");
+    return acl;
+}
+ws::Bytes well_known_sid(WELL_KNOWN_SID_TYPE type) {
+    ws::Bytes sid(SECURITY_MAX_SID_SIZE);
+    DWORD size = static_cast<DWORD>(sid.size());
+    if (!CreateWellKnownSid(type, nullptr, sid.data(), &size)) ws::fail("Create shutdown test SID");
+    sid.resize(size);
+    return sid;
+}
+DWORD allowed_mask(PACL acl, PSID sid) {
+    DWORD mask = 0;
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void* entry = nullptr;
+        if (!GetAce(acl, i, &entry)) ws::fail("Read shutdown test ACE");
+        auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+        if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+            !(ace->Header.AceFlags & INHERIT_ONLY_ACE) && EqualSid(&ace->SidStart, sid))
+            mask |= ace->Mask;
+    }
+    return mask;
+}
+std::wstring dacl_text(PSECURITY_DESCRIPTOR descriptor) {
+    wchar_t* text = nullptr;
+    if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION, &text, nullptr)) ws::fail("Format shutdown test DACL");
+    LocalMemory memory(text, LocalFree);
+    return text;
+}
+class DefaultDacl {
+    Handle token_{nullptr, CloseHandle};
+    ws::Bytes previous_;
+public:
+    explicit DefaultDacl(PSECURITY_DESCRIPTOR descriptor) {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &token))
+            ws::fail("Open shutdown test token");
+        token_.reset(token);
+        DWORD size = 0;
+        GetTokenInformation(token_.get(), TokenDefaultDacl, nullptr, 0, &size);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ws::fail("Size shutdown test default DACL");
+        previous_.resize(size);
+        if (!GetTokenInformation(token_.get(), TokenDefaultDacl, previous_.data(), size, &size))
+            ws::fail("Read shutdown test default DACL");
+        TOKEN_DEFAULT_DACL replacement{descriptor_dacl(descriptor)};
+        if (!SetTokenInformation(token_.get(), TokenDefaultDacl, &replacement, sizeof(replacement)))
+            ws::fail("Set shutdown test default DACL");
+    }
+    ~DefaultDacl() {
+        if (!SetTokenInformation(token_.get(), TokenDefaultDacl, previous_.data(), static_cast<DWORD>(previous_.size())))
+            std::terminate();
+    }
+    DefaultDacl(const DefaultDacl&) = delete;
+    DefaultDacl& operator=(const DefaultDacl&) = delete;
+};
+void check_control_event_security(const std::wstring& name) {
+    const auto descriptor = event_security(name);
+    const auto acl = descriptor_dacl(descriptor.get());
+    auto system = well_known_sid(WinLocalSystemSid);
+    auto administrators = well_known_sid(WinBuiltinAdministratorsSid);
+    auto owner = well_known_sid(WinCreatorOwnerRightsSid);
+    check((allowed_mask(acl, system.data()) & EVENT_ALL_ACCESS) == EVENT_ALL_ACCESS,
+        "SYSTEM can fully access application-created control events");
+    check((allowed_mask(acl, administrators.data()) & EVENT_ALL_ACCESS) == EVENT_ALL_ACCESS,
+        "administrators can open and signal control events independently of the creator's default DACL");
+    check((allowed_mask(acl, owner.data()) & EVENT_ALL_ACCESS) == EVENT_ALL_ACCESS,
+        "the event owner retains control without depending on administrator membership");
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void* entry = nullptr;
+        if (!GetAce(acl, i, &entry)) ws::fail("Read control event ACE");
+        auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+        const auto sid = &ace->SidStart;
+        check(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceFlags == 0 &&
+            (EqualSid(sid, system.data()) || EqualSid(sid, administrators.data()) || EqualSid(sid, owner.data())),
+            "control event permissions are limited to SYSTEM, administrators and the owner");
+    }
+}
 void check_event_absent(const std::wstring& name) {
     Handle opened(OpenEventW(SYNCHRONIZE, FALSE, name.c_str()), CloseHandle);
     const auto error = GetLastError();
@@ -290,6 +391,60 @@ void test_instance_mutex() {
     check_event_absent(ws::shutdown_event_name(conflict_alias));
     check_event_absent(ws::completed_event_name(conflict_alias));
 }
+void test_control_event_security() {
+    const auto alias = "security-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(ws::now_ms());
+    const auto stop_name = ws::shutdown_event_name(alias), completed_name = ws::completed_event_name(alias);
+    // Reproduce a SYSTEM/service default DACL that does not let another
+    // administrator modify events. Only this test process's token is changed.
+    auto restricted = security_descriptor(L"D:P(A;;GA;;;SY)(A;;GR;;;BA)");
+    {
+        ws::Shutdown stop(false);
+        {
+            DefaultDacl default_dacl(restricted.get());
+            stop.claim_adapter(alias);
+        }
+        check_control_event_security(stop_name);
+        check_control_event_security(completed_name);
+        Handle writer(OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, stop_name.c_str()), CloseHandle);
+        Handle observer(OpenEventW(SYNCHRONIZE, FALSE, completed_name.c_str()), CloseHandle);
+        check(writer && observer, "controller opens control events despite the creator's restrictive default DACL");
+        stop.publish_completed();
+        check(WaitForSingleObject(observer.get(), 0) == WAIT_OBJECT_0, "controller observes readiness with the explicit event DACL");
+        check(SetEvent(writer.get()) && WaitForSingleObject(stop.event(), 1000) == WAIT_OBJECT_0,
+            "controller stops the application with the explicit event DACL");
+    }
+    check_event_absent(stop_name);
+    check_event_absent(completed_name);
+    {
+        // An observer may deliberately allow only the owner. Creation attributes
+        // supplied by the application must not broaden these existing DACLs.
+        auto descriptor = security_descriptor(L"D:P(A;;GA;;;OW)");
+        SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor.get(), FALSE};
+        Handle writer(CreateEventExW(&attributes, stop_name.c_str(), CREATE_EVENT_MANUAL_RESET,
+            EVENT_ALL_ACCESS), CloseHandle);
+        Handle observer(CreateEventExW(&attributes, completed_name.c_str(), CREATE_EVENT_MANUAL_RESET,
+            EVENT_ALL_ACCESS), CloseHandle);
+        check(writer && observer, "observer pre-creates control events with a private DACL");
+        const auto original_stop = dacl_text(event_security(stop_name).get());
+        const auto original_completed = dacl_text(event_security(completed_name).get());
+        {
+            ws::Shutdown stop(false);
+            stop.claim_adapter(alias);
+            check(dacl_text(event_security(stop_name).get()) == original_stop &&
+                dacl_text(event_security(completed_name).get()) == original_completed,
+                "claim preserves both observer-created event DACLs exactly");
+            stop.publish_completed();
+            check(WaitForSingleObject(observer.get(), 0) == WAIT_OBJECT_0 && SetEvent(writer.get()) &&
+                WaitForSingleObject(stop.event(), 1000) == WAIT_OBJECT_0,
+                "private pre-created events retain readiness and stop semantics");
+        }
+        check(dacl_text(event_security(stop_name).get()) == original_stop &&
+            dacl_text(event_security(completed_name).get()) == original_completed,
+            "cleanup leaves observer-created event DACLs unchanged");
+    }
+    check_event_absent(stop_name);
+    check_event_absent(completed_name);
+}
 void test_late_shutdown() {
     ws::Shutdown stop(false);
     const auto hwnd = notification_window();
@@ -333,6 +488,15 @@ void test_late_shutdown() {
 }
 int main(int argc, char** argv) {
     try {
+        // Optional cross-account smoke check: run this mode as SYSTEM, then
+        // observe Completed and signal Stop from an elevated administrator.
+        // It exercises the production controller, never adapters or routes.
+        if (argc == 3 && std::string_view(argv[1]) == "--wait-stop") {
+            ws::Shutdown owner(false);
+            owner.claim_adapter(argv[2]);
+            owner.publish_completed();
+            return WaitForSingleObject(owner.event(), 15000) == WAIT_OBJECT_0 ? 0 : 2;
+        }
         if (argc == 3 && (std::string_view(argv[1]) == "--claim" || std::string_view(argv[1]) == "--abandon")) {
             ws::Shutdown owner(false);
             try { owner.claim_adapter(argv[2]); }
@@ -351,6 +515,7 @@ int main(int argc, char** argv) {
         test_named_event();
         test_completed_event();
         test_instance_mutex();
+        test_control_event_security();
         {
             ws::Shutdown stop(false);
             const auto hwnd = notification_window();

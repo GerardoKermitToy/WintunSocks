@@ -9,6 +9,8 @@ public:
 };
 // Stable machine-wide name containing the exact adapter alias. External
 // controllers open with EVENT_MODIFY_STATE, SetEvent, then CloseHandle.
+// Newly created named events allow SYSTEM, Administrators and the owner;
+// observer-created events retain their original permissions.
 std::wstring shutdown_event_name(std::string_view adapter_alias);
 // Readiness notification. Observers may create a manual-reset, unsignaled
 // event before startup, then wait with SYNCHRONIZE access.

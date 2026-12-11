@@ -12,6 +12,35 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
+## SYSTEM-to-administrator event control (2026-12-11)
+
+New application-created `Stop` and `Completed` events use an explicit protected
+DACL granting full access only to SYSTEM, built-in Administrators and the object
+owner. Their rights no longer depend on the launching account's default DACL.
+Unnamed internal events and the instance mutex are unchanged. Pre-created or
+retained events keep their original DACLs; no existing object permissions are
+rewritten.
+
+The new shutdown regression temporarily supplies this test process with a
+restrictive default DACL (SYSTEM full access, Administrators read-only). It
+failed against the original code because Administrators lacked event-modification
+rights, then passed with the explicit DACL. It also verifies owner access,
+absence of grants to other identities, unchanged observer-created DACLs,
+readiness, stop delivery and retained-handle cleanup semantics.
+
+Both applications and all test targets rebuilt in Release and Debug without
+compiler/linker warnings or errors. Each configuration passed **10/10 CTest
+suites**, followed by ten consecutive successful `shutdown` repetitions.
+
+A focused cross-account check launched `shutdown-tests --wait-stop <unique-alias>`
+as actual SYSTEM through a temporary scheduled task in each configuration.
+Elevated administrator PowerShell confirmed the Stop object's SYSTEM owner,
+waited for `Completed` with synchronization-only access, opened `Stop` with
+modification-only access and signaled it. Both SYSTEM controllers exited with
+code `0` and reset retained readiness; temporary tasks were removed. This uses
+the production shutdown controller but creates no Wintun adapter, changes no
+routes and sends no network traffic. No live tunnel suite was run.
+
 ## Wintun dynamic MSVC CRT (2026-12-11)
 
 The external API project now explicitly uses the dynamic MSVC CRT: `/MD`
