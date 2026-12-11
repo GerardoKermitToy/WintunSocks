@@ -106,7 +106,7 @@ class FixtureTests(unittest.TestCase):
                 return len(data)
             def recv(self, _):
                 return self.messages[-1]
-        for size in (4, 64, 512, 1400, 3016, 65485):
+        for size in (4, 64, 512, 1400, 3016, 9016, 65485):
             clients = [Client(), Client()]
             proxy.udp_rounds(clients, 3, size)
             for client in clients:

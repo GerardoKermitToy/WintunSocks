@@ -165,7 +165,7 @@ ctest --preset debug
 ```
 
 A repeatable Release workload with 256 TCP and 256 UDP flows, 32 MiB of bulk TCP
-per family, and 64 rounds of fragmented-size UDP payloads:
+per family, and 64 rounds of 3016-byte UDP payloads (unfragmented at MTU 9000):
 
 ```powershell
 python -I -W error::SyntaxWarning .\tests\local_proxy.py --config Release --flows 256 --bytes 33554432 --udp-rounds 64 --seconds 3 --label measurement
@@ -185,14 +185,18 @@ Separate ordinary/fragmented UDP measurements, with equal echo counts per case
 and independent IPv4/IPv6 phases. Start a fresh process for each payload size:
 
 ```powershell
-foreach ($size in 64,512,1400,3016) { python -I -W error::SyntaxWarning .\tests\local_proxy.py --config Release --flows 256 --bytes 1048576 --udp-rounds 256 --seconds 1 --udp-matrix --udp-payload-sizes $size --label "udp-$size"; if ($LASTEXITCODE) { throw "UDP case failed: $size" } }
+foreach ($size in 64,512,1400,3016,9016) { python -I -W error::SyntaxWarning .\tests\local_proxy.py --config Release --flows 256 --bytes 1048576 --udp-rounds 256 --seconds 1 --udp-matrix --udp-payload-sizes $size --label "udp-$size"; if ($LASTEXITCODE) { throw "UDP case failed: $size" } }
 ```
 
 `--flows 256` creates 128 UDP associations per family (plus 256 idle TCP flows).
 Each matrix case warms its selected flows with 8 unmeasured rounds, then measures
 32,768 datagram echoes. A single echo includes one request and its reply.
-Sizes are application payload bytes: 64, 512 and 1400 fit without fragmentation
-for either family at the independently checked MTU of 1500; 3016 does not.
+Sizes are application payload bytes: 64, 512, 1400 and 3016 fit without tunnel
+IP fragmentation for either family at the independently checked MTU of 9000;
+9016 does not. External SOCKS5 UDP transport can still fragment at its own path
+MTU. A preserved `--executable` baseline uses its measured interface MTUs instead
+of requiring 9000. Historical results below used MTU 1500 and are not directly
+comparable with the new tunnel MTU.
 The isolated-size procedure prevents earlier sizes' buffer/fragment history from
 entering a later case. Within each process, IPv4 precedes IPv6. UDP handshakes,
 TCP warmup, bulk TCP and adapter setup are outside every UDP phase, while the
@@ -214,7 +218,8 @@ private commit/working set and microseconds of CPU per echo. Result metadata
 records executable and fixture SHA-256, Windows build and Python version.
 
 The fixture checks TCP payload/order and half-close, IPv4/IPv6 UDP including
-fragmentation and bursts larger than one receive fairness batch, ICMP delivery
+fragmentation when `--udp-matrix` includes oversized payloads, bursts larger than
+one receive fairness batch, ICMP delivery
 when a UDP control session closes, readiness/stop events and graceful exit.
 It checks that the temporary adapter and named events disappear and that
 NetworkList keys/values match the pre-test snapshot. Silent executables must

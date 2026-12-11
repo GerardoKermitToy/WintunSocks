@@ -171,7 +171,7 @@ Bridge::Impl::Impl(Adapter& adapter, const ProxyConfig& proxy, const Outbound& o
     lwip_init();
     ip4_addr_t address{adapter.address}, mask{htonl(prefix_mask(Adapter::ipv4_prefix_length))}, gateway{};
     if (!netif_add(&interface, &address, &mask, &gateway, this, [](netif* iface) -> err_t {
-        iface->name[0] = 'w'; iface->name[1] = 's'; iface->mtu = 1500;
+        iface->name[0] = 'w'; iface->name[1] = 's'; iface->mtu = adapter_mtu;
         iface->output = output; iface->output_ip6 = output6; return ERR_OK;
     }, ip_input)) throw std::runtime_error("lwIP netif_add failed");
     if (adapter.ipv6) {

@@ -50,6 +50,8 @@ struct RouteMetrics {
     ULONG route_metric = 0;
 };
 RouteMetrics choose_route_metrics(ULONG max_interface_metric, uint64_t max_default_metric, bool preferred);
+// Keep the Windows IP interfaces and the private lwIP netif in sync.
+inline constexpr uint16_t adapter_mtu = 9000;
 inline constexpr wchar_t adapter_tunnel_type[] = L"Wintun SOCKS5";
 // Read-only priority classification, never evidence of device/route ownership.
 // Ordinary instances are peers, not external defaults to outbid indefinitely.

@@ -280,6 +280,9 @@ handlers: Bridge already admits only unicast TCP/UDP. ICMP error generation,
 checksums, IPv4/IPv6 fragmentation/reassembly and TCP timers remain enabled.
 Neighbor packet queues and TCP reachability hints are disabled for the IP-only
 Wintun interface; ND6 MTU handling remains available for IPv6 output.
+The created Windows IP interfaces and private lwIP interface share MTU 9000.
+This does not change the external interface/path MTU: SOCKS5 UDP transport may
+still require IP fragmentation on the way to the relay. TCP MSS remains 1460.
 lwIP diagnostics are discarded at compile time in every configuration.
 Assertion conditions still execute and abort on invariant failure, but their
 messages, source paths and the former diagnostic formatter are not compiled in.

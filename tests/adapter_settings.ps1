@@ -102,8 +102,9 @@ try {
         throw 'DNS registration was not disabled'
     }
     $ip = Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4
-    $ip | Select-Object InterfaceIndex,Dhcp,Forwarding,Advertising,RouterDiscovery,WeakHostSend,WeakHostReceive |
+    $ip | Select-Object InterfaceIndex,NlMtu,Dhcp,Forwarding,Advertising,RouterDiscovery,WeakHostSend,WeakHostReceive |
         Format-List
+    if ($ip.NlMtu -ne 9000) { throw 'Wintun IPv4 MTU must be 9000' }
     if ($ip.Dhcp -ne 'Disabled' -or $ip.Forwarding -ne 'Disabled' -or $ip.Advertising -ne 'Disabled' -or
         $ip.RouterDiscovery -ne 'Disabled' -or $ip.WeakHostSend -ne 'Disabled' -or $ip.WeakHostReceive -ne 'Disabled') {
         throw 'Unexpected IPv4 interface settings'
@@ -121,6 +122,7 @@ try {
     }
     if ($IPv6) {
         $ip6 = Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv6
+        if ($ip6.NlMtu -ne 9000) { throw 'Wintun IPv6 MTU must be 9000' }
         if ($ip6.Forwarding -ne 'Disabled' -or $ip6.Advertising -ne 'Disabled' -or
             $ip6.RouterDiscovery -ne 'Disabled' -or $ip6.WeakHostSend -ne 'Disabled' -or $ip6.WeakHostReceive -ne 'Disabled') {
             throw 'Unexpected IPv6 interface settings'

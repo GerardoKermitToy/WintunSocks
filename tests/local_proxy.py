@@ -436,7 +436,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=3)
     parser.add_argument("--udp-rounds", type=int, default=8)
     parser.add_argument("--udp-matrix", action="store_true", help="Measure each payload size separately for IPv4 and IPv6")
-    parser.add_argument("--udp-payload-sizes", type=int, nargs="+", default=[64, 512, 1400, 3016],
+    parser.add_argument("--udp-payload-sizes", type=int, nargs="+", default=[64, 512, 1400, 3016, 9016],
                         help="UDP matrix application payload bytes; workload controls, not application quotas")
     parser.add_argument("--read-delay", type=float, default=0, help="Delay each bulk reader to exercise TCP backpressure")
     parser.add_argument("--bytes", type=int, default=8 * 1024 * 1024, help="TCP bytes per family")
@@ -507,7 +507,10 @@ def main():
                     for interface in interfaces:
                         family = "IPv4" if interface["AddressFamily"] == 2 else "IPv6"
                         mtu[family] = interface["NlMtu"]
-                    life.check(mtu == {"IPv4": 1500, "IPv6": 1500}, "UDP matrix independently verifies both interface MTUs are 1500")
+                    life.check(set(mtu) == {"IPv4", "IPv6"} and all(value > 0 for value in mtu.values()),
+                               "UDP matrix independently reads both interface MTUs")
+                    if not args.executable:
+                        life.check(mtu == {"IPv4": 9000, "IPv6": 9000}, "current build uses MTU 9000 for both families")
                 stats = ProcessStats(process.pid)
                 results["empty_idle"] = measure(stats, lambda: time.sleep(args.seconds))
                 with concurrent.futures.ThreadPoolExecutor(max_workers=32) as executor:

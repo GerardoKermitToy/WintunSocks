@@ -190,7 +190,7 @@ void Adapter::configure() {
         // interface. That sentinel is not legal input to SetIpInterfaceEntry.
         iface.SitePrefixLength = 0;
         iface.UseAutomaticMetric = FALSE; iface.Metric = interface_metric;
-        iface.NlMtu = 1500; iface.DadTransmits = 0;
+        iface.NlMtu = adapter_mtu; iface.DadTransmits = 0;
         iface.ForwardingEnabled = FALSE;
         iface.WeakHostSend = FALSE; iface.WeakHostReceive = FALSE;
         iface.AdvertisingEnabled = FALSE;

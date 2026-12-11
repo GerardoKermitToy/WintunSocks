@@ -81,9 +81,10 @@ ws::Bytes client_packet(bool ipv6, size_t size, uint8_t tag = 0) {
     ws::write_be16(udp.data() + 6, checksum ? checksum : 0xffff);
     return bytes;
 }
-std::vector<ws::Bytes> fragments(const ws::Bytes& bytes) {
+std::vector<ws::Bytes> fragments(const ws::Bytes& bytes, size_t mtu = ws::adapter_mtu) {
     const bool ipv6 = (bytes[0] >> 4) == 6;
-    const size_t header = ipv6 ? 40 : 20, chunk = ipv6 ? 1448 : 1480;
+    const size_t header = ipv6 ? 40 : 20;
+    const size_t chunk = (mtu - header - (ipv6 ? 8 : 0)) & ~size_t(7);
     const auto transport = std::span(bytes).subspan(header);
     std::vector<ws::Bytes> result;
     for (size_t offset = 0; offset < transport.size(); offset += chunk) {
@@ -237,8 +238,8 @@ struct Fixture {
     }
     void settle() { for (int i = 0; i < 30; ++i) turn(); }
     void inject(const ws::Bytes& packet) {
-        if (packet.size() <= 1500) adapter.input.push_back(packet);
-        else for (auto& part : fragments(packet)) { check(part.size() <= 1500, "fragment fits Wintun-sized input"); adapter.input.push_back(std::move(part)); }
+        if (packet.size() <= ws::adapter_mtu) adapter.input.push_back(packet);
+        else for (auto& part : fragments(packet)) { check(part.size() <= ws::adapter_mtu, "fragment fits Wintun-sized input"); adapter.input.push_back(std::move(part)); }
     }
     void establish(bool ipv6) {
         inject(client_packet(ipv6, 7)); until([&] { return !proxy.records.empty(); });
@@ -279,7 +280,8 @@ void test_idle_deadline(bool ipv6) {
 }
 void test_fragment_timers(bool ipv6) {
     Fixture fixture;
-    auto parts = fragments(client_packet(ipv6, 3016));
+    // A smaller source-path MTU can still fragment a datagram below our MTU.
+    auto parts = fragments(client_packet(ipv6, 3016), 1500);
     fixture.adapter.input.push_back(parts.front()); fixture.bridge.step();
     check(fixture.bridge.wait_timeout() <= 1000 && fixture.proxy.records.empty(),
         "incomplete datagram arms the real reassembly timer without creating a UDP flow");
@@ -376,6 +378,33 @@ void test_drop_logging(bool ipv6) {
     check(fixture.bridge.metrics().udp_associations == before.udp_associations, "UDP exchange survives both logged and silent oversize drops");
     std::printf("PASS UDP IPv%d: console drop diagnostics and silent-mode suppression\n", ipv6 ? 6 : 4);
 }
+void test_mtu(bool ipv6) {
+    check(ws::adapter_mtu == 9000, "Windows and lwIP share MTU 9000");
+    Fixture fixture;
+    const size_t header = ipv6 ? 40 : 20;
+    const size_t unfragmented_limit = ws::adapter_mtu - header - 8;
+    for (const size_t size : {size_t(3000), size_t(3016), unfragmented_limit, unfragmented_limit + 1}) {
+        const auto packet = client_packet(ipv6, size);
+        const auto payload = std::span(packet).subspan(header + 8);
+        const auto records = fixture.proxy.records.size(), emitted = fixture.adapter.emitted.size();
+        const auto received = fixture.bridge.metrics().udp_down;
+        fixture.inject(packet);
+        fixture.until([&] { return fixture.proxy.records.size() == records + 1; });
+        const auto& record = fixture.proxy.records.back();
+        check(record.bytes == ws::socks_udp_packet(remote(ipv6), payload),
+            "jumbo UDP input preserves one SOCKS5 datagram and its exact payload");
+        fixture.proxy.reply(record, record.bytes);
+        fixture.until([&] { return fixture.bridge.metrics().udp_down == received + 1; });
+        check(fixture.adapter.emitted.size() - emitted == (size <= unfragmented_limit ? 1u : 2u),
+            "UDP replies fragment only above the 9000-byte IP MTU");
+        for (size_t i = emitted; i < fixture.adapter.emitted.size(); ++i)
+            check(fixture.adapter.emitted[i].size() <= ws::adapter_mtu, "jumbo UDP reply respects MTU 9000");
+        if (size <= unfragmented_limit) fixture.check_reply(ipv6, remote(ipv6), payload);
+    }
+    check(fixture.bridge.metrics().udp_associations == 1 && fixture.bridge.metrics().dropped == 0,
+        "jumbo and fragmented datagrams retain one healthy UDP association");
+    std::printf("PASS UDP IPv%d: 3000/3016-byte payloads and MTU 9000 boundary\n", ipv6 ? 6 : 4);
+}
 void test_size_boundaries(bool ipv6) {
     Fixture fixture;
     fixture.inject(client_packet(ipv6, ws::socks_udp_payload_limit(ipv6) + 1));
@@ -388,7 +417,7 @@ void test_size_boundaries(bool ipv6) {
     fixture.proxy.reply(fixture.proxy.records.front(), fixture.proxy.records.front().bytes);
     fixture.until([&] { return fixture.bridge.metrics().udp_down == 1; });
     check(fixture.adapter.emitted.size() > 1, "largest UDP reply is fragmented for the local MTU");
-    for (const auto& packet : fixture.adapter.emitted) check(packet.size() <= 1500, "UDP reply fragments respect the local MTU");
+    for (const auto& packet : fixture.adapter.emitted) check(packet.size() <= ws::adapter_mtu, "UDP reply fragments respect the local MTU");
     std::printf("PASS UDP IPv%d: initial oversize and largest accepted datagram\n", ipv6 ? 6 : 4);
 }
 void test_last_quote(bool ipv6) {
@@ -477,7 +506,7 @@ int main() {
         for (const bool ipv6 : {false, true}) {
             test_idle_deadline(ipv6); test_fragment_timers(ipv6);
             test_changed_remote(ipv6); test_oversize(ipv6, false); test_oversize(ipv6, true);
-            test_size_boundaries(ipv6); test_last_quote(ipv6); test_drop_logging(ipv6); test_domain(ipv6); test_queue(ipv6);
+            test_mtu(ipv6); test_size_boundaries(ipv6); test_last_quote(ipv6); test_drop_logging(ipv6); test_domain(ipv6); test_queue(ipv6);
         }
         std::printf("UDP regressions passed (%u checks); no real adapters, route changes, external DNS or remote targets.\n", checks);
         return 0;
