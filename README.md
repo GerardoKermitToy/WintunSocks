@@ -307,3 +307,11 @@ same arguments to diagnose a problem.
 - [Performance and local regression testing](docs/PERFORMANCE.md)
 - [Test results and unverified scenarios](docs/TEST_REPORT.md)
 - [Third-party notices and licenses](THIRD_PARTY_NOTICES.md)
+
+## License
+
+wintun-socks is licensed under the GNU General Public License, version 3 only
+(`GPL-3.0-only`). See [LICENSE](LICENSE) for the full text.
+
+Third-party components retain their respective licenses; see
+[Third-party notices and licenses](THIRD_PARTY_NOTICES.md).
