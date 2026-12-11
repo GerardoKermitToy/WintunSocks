@@ -69,8 +69,9 @@ Normally on-link defaults have LOWER priority than existing defaults.
 --default-route temporarily raises conflicting default metrics and restores them on exit.
 More-specific routes still win; --bypass-addresses adds old-path /32 and /128 exceptions.
 Without --ipv6 the IPv6 defaults are unchanged. Bypasses need existing routes, not DNS names.
-Only requested IP bindings remain enabled on the new adapter; NetBIOS, DNS registration,
-LLMNR and mDNS are disabled there. Other adapters and global services are unchanged.
+Adapter hardening (bindings, NetBIOS, DNS registration, LLMNR and mDNS) is best-effort.
+Optional errors are warnings, not startup failures. Only this adapter is changed.
+Other adapters and global services are unchanged.
 With --ipv6 an on-link ::/0 with the same selected priority is added too.
 Normally clients must bind the Wintun source IP (SkipAsSource=true).
 --no-skip-as-source permits automatic source selection; it does not change priority.
@@ -127,13 +128,6 @@ int run_application(int argc, char** argv) {
     const auto proxy = outbound.proxy;
     std::vector<ws::RoutePath> bypasses;
     for (const auto& address : options.adapter.bypass_addresses) bypasses.push_back(ws::RoutePath::find(address));
-    const auto before = ws::default_routes();
-    // Only the proxy needs a pre-existing route. Diagnostic targets may be
-    // unreachable until Wintun supplies a default, including in bound mode.
-    const auto test_route_before = options.adapter.default_route ? std::nullopt :
-        ws::best_route({options.test_address, 80});
-    const auto ipv6_route_before = options.adapter.ipv6 && !options.adapter.default_route ?
-        ws::best_route(ws::Endpoint::v6(options.test_address6)) : std::nullopt;
     stop.check();
     // Remove this alias's stale records before the profile snapshot and adapter
     // creation, including when an older same-name Wintun still exists.
@@ -149,25 +143,10 @@ int run_application(int argc, char** argv) {
         if (adapter.default_route) routes.preserve_proxy_route();
         for (const auto& path : bypasses) routes.preserve_route(path);
         routes.add_default();
-        if (options.adapter.ipv6) {
-            routes.add_default(AF_INET6);
-            const auto unbound = ws::best_route(ws::Endpoint::v6(options.test_address6));
-            if (!adapter.default_route && !ws::preserves_existing_route(ipv6_route_before, unbound))
-                throw std::runtime_error("Low-priority Wintun route changed ordinary IPv6 routing");
-            if (!adapter.default_route) ws::log(ipv6_route_before ? "[PASS] Existing unbound IPv6 route is unchanged" :
-                "[INFO] No pre-existing IPv6 route; bound IPv6 traffic will use the SOCKS tunnel");
-        }
-        if (!adapter.default_route && options.routes.empty()) {
-            const auto unbound = ws::best_route({options.test_address, 80});
-            if (!ws::preserves_existing_route(test_route_before, unbound))
-                throw std::runtime_error("Low-priority Wintun route changed ordinary unbound routing");
-            if (test_route_before) ws::log("[PASS] Unbound route to " + ws::Endpoint{options.test_address, 0}.ip() + " still uses original ifIndex=" + std::to_string(test_route_before->index));
-            else ws::log("[INFO] No pre-existing IPv4 route; bound IPv4 traffic will use the SOCKS tunnel");
-        }
+        if (options.adapter.ipv6) routes.add_default(AF_INET6);
         for (auto route : options.routes) routes.add(route);
-        for (const auto& path : bypasses) path.assert_preserved();
-        ws::RoutePath{proxy, outbound.source, outbound.route}.assert_preserved();
-        if (before != routes.original_defaults()) throw std::runtime_error("Existing default routes changed during adapter creation");
+        // Windows routes may change during setup. Native notifications reconcile
+        // the current path; a stale snapshot must never reject a ready adapter.
         ws::log("Adapter: " + adapter.name + "  IPv4=" + ws::Endpoint{adapter.address, 0}.ip() + "/" +
             std::to_string(ws::Adapter::ipv4_prefix_length) + "  ifIndex=" + std::to_string(adapter.index));
         ws::log("Stop event: " + ws::utf8(ws::shutdown_event_name(adapter.name)) + " (OpenEvent + SetEvent)");

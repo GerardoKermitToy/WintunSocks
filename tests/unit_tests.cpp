@@ -1,4 +1,3 @@
-#include "adapter_reuse.hpp"
 #include "network.hpp"
 #include "protocol.hpp"
 #include <array>
@@ -19,43 +18,6 @@ void check(bool value, const char* name) { ++checks; if (!value) throw std::runt
 void throws(const std::function<void()>& action, const char* name) {
     bool threw = false; try { action(); } catch (const std::exception&) { threw = true; }
     check(threw, name);
-}
-struct AdapterCreation {
-    static inline std::string calls;
-    static inline bool first = false, second = false, removal_error = false;
-    static WINTUN_ADAPTER_HANDLE WINAPI create(LPCWSTR name, LPCWSTR type, const GUID* guid) {
-        check(std::wstring_view(name) == L"127_0_0_1_1234", "adapter creation keeps the requested name");
-        check(std::wstring_view(type) == ws::adapter_tunnel_type && !guid, "adapter creation keeps the standard Wintun arguments");
-        const bool success = calls.empty() ? first : second;
-        calls += 'C';
-        SetLastError(success ? ERROR_SUCCESS : ERROR_DEVICE_NOT_AVAILABLE);
-        return success ? reinterpret_cast<WINTUN_ADAPTER_HANDLE>(uintptr_t(1)) : nullptr;
-    }
-    static void remove(LPCWSTR name) {
-        check(std::wstring_view(name) == L"127_0_0_1_1234", "adapter removal uses the requested name directly");
-        calls += 'R';
-        if (removal_error) throw std::runtime_error("injected native removal failure");
-    }
-};
-void test_adapter_creation() {
-    const ws::AdapterCreateApi api{AdapterCreation::create, AdapterCreation::remove};
-    for (bool removal_error : {false, true}) {
-        AdapterCreation::calls.clear();
-        AdapterCreation::first = true;
-        AdapterCreation::second = false;
-        AdapterCreation::removal_error = removal_error;
-        check(ws::create_adapter(L"127_0_0_1_1234", api) != nullptr && AdapterCreation::calls == "C",
-            "successful creation never enumerates, opens or removes existing adapters");
-        AdapterCreation::calls.clear();
-        AdapterCreation::first = false;
-        AdapterCreation::second = true;
-        check(ws::create_adapter(L"127_0_0_1_1234", api) != nullptr && AdapterCreation::calls == "CRC",
-            "failed creation removes by name and retries even if removal reports an error");
-        AdapterCreation::calls.clear();
-        AdapterCreation::second = false;
-        throws([&] { ws::create_adapter(L"127_0_0_1_1234", api); }, "a failed second create reports the native error");
-        check(AdapterCreation::calls == "CRC", "failed creation has no extra attempts, checks or waits");
-    }
 }
 void test_adapter_names() {
     auto proxy = ws::parse_proxy("127.0.0.1:1234");
@@ -132,17 +94,6 @@ void test_route_policy() {
     check(!ws::overlaps({ws::parse_ipv6("fd12:3456::42"), ws::Adapter::ipv6_prefix_length}, {ws::parse_ipv6("fd12:3456::7"), 128}),
         "IPv6 host prefix does not capture another address in its selection pool");
     check(!defaults.ipv6 && defaults.skip_as_source && !defaults.default_route, "default adapter policy remains source-bound and low-priority");
-    const ws::RouteSelection original{{ws::parse_ipv4("192.0.2.8"), 0}, 7};
-    check(ws::preserves_existing_route(std::nullopt, std::nullopt), "no original diagnostic route is not a startup error");
-    check(ws::preserves_existing_route(std::nullopt, original), "a new diagnostic route is allowed when none existed");
-    check(ws::preserves_existing_route(original, original), "existing source and interface are preserved");
-    check(!ws::preserves_existing_route(original, std::nullopt), "losing an existing diagnostic route is still an error");
-    auto changed = original;
-    ++changed.index;
-    check(!ws::preserves_existing_route(original, changed), "changing an existing diagnostic interface is still an error");
-    changed = original;
-    changed.source.address = ws::parse_ipv4("192.0.2.9");
-    check(!ws::preserves_existing_route(original, changed), "changing an existing diagnostic source is still an error");
     auto metrics = ws::choose_route_metrics(25, 50, false);
     check(metrics.interface_metric == 5000 && metrics.route_metric == 5000, "ordinary route keeps the metric floor");
     metrics = ws::choose_route_metrics(7000, 20000, false);
@@ -157,8 +108,12 @@ void test_route_policy() {
         ws::preferred_route_metric(0, 1) == 1, "preferred mode raises only conflicting defaults to effective metric two");
     check(ws::preferred_route_metric(0, 2) == 0 && ws::preferred_route_metric(7, 0) == 7 &&
         ws::preferred_route_metric(0xffffffff, 1) == 0xffffffff, "nonconflicting default metrics remain unchanged without overflow");
-    throws([&] { (void)ws::choose_route_metrics(0xffffffff, 0, false); }, "ordinary metric rejects interface overflow");
-    throws([&] { (void)ws::choose_route_metrics(1, UINT64_MAX, false); }, "ordinary metric rejects overflow before adding the margin");
+    metrics = ws::choose_route_metrics(0xffffffff, 0, false);
+    check(metrics.interface_metric == 0x7fffffff && metrics.route_metric == 0x7fffffff,
+        "high interface metrics clamp to the native range instead of rejecting startup");
+    metrics = ws::choose_route_metrics(1, UINT64_MAX, false);
+    check(metrics.interface_metric == 0x7fffffff && metrics.route_metric == 0x7fffffff,
+        "high default metrics clamp without overflow or a startup refusal");
     ws::Outbound outbound;
     outbound.proxy = {ws::parse_ipv4("203.0.113.7"), 1080};
     outbound.source = {ws::parse_ipv4("192.0.2.8"), 0}; outbound.index = 7;
@@ -232,7 +187,6 @@ int main() {
         ws::Winsock winsock;
         test_options(check);
         test_adapter_names();
-        test_adapter_creation();
         test_route_policy();
         test_routes(check);
         test_packet_filter(check);

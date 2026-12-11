@@ -72,7 +72,8 @@ try {
         if ($p.HasExited) { throw 'Application exited before adapter configuration completed' }
         if ($silent) {
             # No diagnostic output in the Windows-subsystem executable. Routes
-            # are installed only after adapter configuration has been verified.
+            # Routes appear after required IP/session setup; this fixture verifies
+            # optional hardening independently instead of relying on app readbacks.
             $ready = @(Get-NetRoute -InterfaceAlias $adapterName -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue).Count -eq 1
             if ($ready -and $IPv6) {
                 $ready = @(Get-NetRoute -InterfaceAlias $adapterName -DestinationPrefix '::/0' -ErrorAction SilentlyContinue).Count -eq 1
@@ -117,9 +118,6 @@ try {
     $poolRoute4 = @(Get-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix ([Net.IPAddress]::new($pool4).ToString() + '/24') -ErrorAction SilentlyContinue)
     if ($hostRoute4.Count -ne 1 -or $poolRoute4.Count) {
         throw 'Wintun must have its own IPv4 host route, not a connected route to the address-selection /24 pool'
-    }
-    if (-not $silent -and -not (Select-String -Path $stdout -Pattern 'LLMNR and mDNS disabled' -Quiet)) {
-        throw 'Native LLMNR/mDNS verification did not complete'
     }
     if ($IPv6) {
         $ip6 = Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv6

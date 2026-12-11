@@ -101,10 +101,6 @@ if(BUILD_TESTING)
   target_compile_options(shutdown-tests PRIVATE /W4 /permissive- /utf-8)
   add_test(NAME shutdown COMMAND shutdown-tests)
   set_tests_properties(shutdown PROPERTIES TIMEOUT 30)
-  # Elevated live-only fixture, never registered with ordinary CTest.
-  add_executable(adapter-create-retry tests/adapter_create_retry.cpp)
-  target_link_libraries(adapter-create-retry PRIVATE proxy_support)
-  target_compile_options(adapter-create-retry PRIVATE /W4 /permissive- /utf-8)
   # Connected regression tests use loopback only; never create adapters/routes.
   add_executable(loopback-tests tests/loopback_tests.cpp tests/proxy_tests.cpp)
   target_link_libraries(loopback-tests PRIVATE proxy_support)
@@ -128,7 +124,7 @@ if(BUILD_TESTING)
 endif()
 # Direct imports are resolved before main, including in tests that link adapter code.
 if(EXISTS "${CMAKE_SOURCE_DIR}/wintun.dll")
-  foreach(binary IN ITEMS wintun-socks wintun-socksw unit-tests memory-tests shutdown-tests adapter-create-retry loopback-tests tcp-tests udp-tests)
+  foreach(binary IN ITEMS wintun-socks wintun-socksw unit-tests memory-tests shutdown-tests loopback-tests tcp-tests udp-tests)
     if(TARGET ${binary})
       add_custom_command(TARGET ${binary} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/wintun.dll" "$<TARGET_FILE_DIR:${binary}>/wintun.dll")

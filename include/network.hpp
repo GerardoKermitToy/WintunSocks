@@ -20,16 +20,7 @@ std::vector<Cidr> active_subnets();
 Cidr choose_private_subnet(std::span<const Cidr> occupied, uint32_t seed);
 std::vector<Cidr6> active_subnets6();
 Cidr6 choose_private_subnet6(std::span<const Cidr6> occupied, Ipv6Address seed);
-struct RouteSelection {
-    Endpoint source;
-    NET_IFINDEX index = 0;
-    bool operator==(const RouteSelection&) const = default;
-};
-std::optional<RouteSelection> best_route(Endpoint destination);
-// A diagnostic target need not be reachable before Wintun supplies a route.
-bool preserves_existing_route(const std::optional<RouteSelection>& before, const std::optional<RouteSelection>& after);
-std::vector<std::string> default_routes(NET_IFINDEX exclude = 0);
-// Configure only this interface; throw if the requested state cannot be verified.
+// Configure only this interface. Optional hardening is best-effort at startup.
 void configure_ip_bindings(const NET_LUID& luid, bool ipv6 = false, HANDLE stop = nullptr);
 void disable_adapter_name_services(const NET_LUID& luid);
 void disable_netbios(const NET_LUID& luid, HANDLE stop = nullptr);
@@ -53,7 +44,6 @@ struct RoutePath {
     Endpoint source;
     MIB_IPFORWARD_ROW2 route{};
     static RoutePath find(Endpoint destination);
-    void assert_preserved() const;
 };
 struct RouteMetrics {
     ULONG interface_metric = 0;
@@ -105,10 +95,9 @@ public:
     // paths, retain failed removals, and never adopt/delete external routes.
     void replace_created(std::span<const MIB_IPFORWARD_ROW2> desired);
     bool owns(const MIB_IPFORWARD_ROW2& row) const;
-    void set_metric(const MIB_IPFORWARD_ROW2& original, ULONG metric);
-    // Normalize only our still-applied metric edits for invariant comparisons.
+    bool set_metric(const MIB_IPFORWARD_ROW2& original, ULONG metric);
+    // Normalize only our still-applied metric edits for external path selection.
     ULONG original_metric(const MIB_IPFORWARD_ROW2& row) const;
-    std::vector<std::string> original_defaults(NET_IFINDEX exclude) const;
 };
 // Valid, operational external-interface candidates. Selection is separated
 // from native enumeration for deterministic tests without routes or traffic.
@@ -155,7 +144,6 @@ public:
     // Between these calls only nonthrowing copies into the Wintun ring are safe.
     std::span<uint8_t> allocate_send(size_t size);
     void commit_send(std::span<uint8_t> packet);
-    void assert_default(ADDRESS_FAMILY family = AF_INET) const;
     // Low-priority mode only; keep new active defaults ahead of Wintun.
     void raise_interface_metric(ULONG metric);
     void track_network_profiles() { profiles_.capture(luid); }
@@ -182,7 +170,6 @@ public:
     // Only call in response to a native network-change completion. A missing
     // external path leaves existing exceptions intact and suspends the bridge.
     std::optional<Outbound> refresh(std::span<const Endpoint> bypass_addresses);
-    std::vector<std::string> original_defaults() const { return overrides_.original_defaults(adapter_.index); }
 };
 // Select the outgoing interface and bind an explicit, non-wildcard source IP.
 void bind_to_adapter(SOCKET socket, NET_IFINDEX index, Endpoint source);

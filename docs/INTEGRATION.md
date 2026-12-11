@@ -87,6 +87,30 @@ are not preserved by contract. Only the new create handle is used by the bridge
 and removed during normal cleanup. Required reboots and final native creation
 errors are reported, never handled by automatically rebooting Windows.
 
+## Startup behavior
+
+Changes to Windows defaults, diagnostic routes, proxy selection or bypass paths
+while the adapter is being created are not startup errors. The application does
+not compare global routing snapshots or reject the adapter using post-setup
+priority/path assertions. Native network notifications reconcile current paths;
+loss of an external path suspends new proxy connections without deleting Wintun.
+
+NetBIOS, protocol-binding and DNS/name-service hardening are attempted separately
+on the exact created adapter. Failure of one does not skip the others or fail
+startup; the console build reports a warning. No configuration readback pass or
+WMI discovery/verification retry loop gates readiness. The INetCfg write lock is
+requested once without waiting. Optional hardening is not guaranteed after such
+a warning; silent builds still emit nothing. An unavailable NetworkList snapshot
+also does not block startup, but disables runtime profile deletion because
+ownership cannot be established safely.
+
+Native failures in required Wintun session, IP configuration, route installation,
+notification/bridge resources and cancellation are still reported. `Completed`
+means mandatory setup and bridge initialization succeeded, not that all optional
+hardening succeeded or that the SOCKS server is reachable. Only routes created
+by this instance enter its cleanup journal; a pre-existing matching Wintun
+default is left unmanaged instead of aborting startup.
+
 ## Socket binding
 
 By default, adapter addresses use `SkipAsSource=true`. Selecting the interface
@@ -175,7 +199,7 @@ obsolete owned ones. Pre-existing or externally modified host routes are never
 adopted or deleted. New conflicting physical defaults receive the same journaled
 RouteMetric override as during startup. Low-priority mode can increase only its
 own Wintun InterfaceMetric to remain below new active external defaults. Ordinary
-low-priority instances are peers: startup, recovery and priority verification
+low-priority instances are peers: startup and recovery
 exclude each other's interfaces/defaults from that baseline. Otherwise each
 instance would repeatedly raise its metric in response to the other's native
 notification. Classification requires a virtual interface, the application tunnel
@@ -211,8 +235,9 @@ directly to the target.
 Adapter addresses have host prefixes `/32` and `/128`. Random RFC1918 `/24` and
 ULA `/64` pools are only for address selection; they do not create connected
 routes for neighboring addresses. Only the created adapter's bindings and
-name-registration settings are changed. Requested IP bindings stay enabled;
-NetBIOS, DNS registration, LLMNR, mDNS and optional non-IP bindings are disabled.
+name-registration settings are changed. The application requests the enabled IP
+bindings and disables NetBIOS, DNS registration, LLMNR, mDNS and non-IP bindings
+on a best-effort basis; optional failures warn without discarding the adapter.
 Other interfaces, global services and firewall rules are not modified.
 
 Without `--default-route`, initial default metrics are chosen at startup.
@@ -230,7 +255,8 @@ Wintun default effective metric = 2 * M
 ```
 
 IPv4 is always included; `--ipv6` also includes IPv6 interfaces/defaults in the
-calculation and adds `::/0`. High metrics preserve the priority of existing
+calculation and adds `::/0`. `M` is clamped to `0x7fffffff` rather than rejecting
+high-metric networks. High metrics preserve the priority of ordinary existing
 defaults, but are not a kill switch if those defaults disappear.
 
 Preferred-default setup proceeds as follows:
@@ -244,8 +270,9 @@ Preferred-default setup proceeds as follows:
    For enabled families only, temporarily raise conflicting active defaults'
    RouteMetrics to make their effective metric `2`. Original interface metrics
    and automatic-metric settings are unchanged; there are no split `/1` routes.
-4. Verify priority and preservation of proxy/bypass paths before publishing
-   readiness. SOCKS sockets also stay bound to the original interface and source.
+4. Initialize the bridge and publish readiness without global routing snapshot,
+   priority or selected-path equality gates. SOCKS sockets stay bound to the
+   selected external interface and source; native notifications reconcile changes.
 5. On graceful stop or setup error, remove owned Wintun defaults, restore only
    still-applied metric edits, then remove owned bypasses. Preserve externally
    changed metrics/owners and other current route fields. Never recreate an

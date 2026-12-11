@@ -10,7 +10,7 @@ using Microsoft::WRL::ComPtr;
 void check_hresult(HRESULT status, std::string_view operation) {
     if (FAILED(status)) fail(operation, static_cast<DWORD>(status));
     if (status == NETCFG_S_REBOOT)
-        throw std::runtime_error(std::string(operation) + ": Windows restart required; refusing to start the bridge");
+        log(std::string(operation) + ": Windows reports that a restart is required; continuing with the current adapter");
 }
 class ComApartment {
 public:
@@ -33,24 +33,17 @@ class NetConfiguration {
     bool initialized_ = false;
 public:
     ComPtr<INetCfg> config;
-    void initialize(bool write, HANDLE stop = nullptr) {
+    void initialize(HANDLE stop) {
         check_stop(stop);
         check_hresult(CoCreateInstance(CLSID_CNetCfg, nullptr, CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(&config)), "Create network configuration");
-        if (write) {
-            check_hresult(config.As(&lock_), "Get network configuration lock");
-            const auto deadline = now_ms() + 10000;
-            HRESULT status;
-            do {
-                check_stop(stop);
-                ComString owner;
-                status = lock_->AcquireWriteLock(100, L"wintun-socks adapter configuration", &owner.value);
-                check_hresult(status, "Acquire network configuration lock");
-            } while (status == S_FALSE && now_ms() < deadline);
-            if (status != S_OK) throw std::runtime_error("Network configuration is locked by another application");
-            locked_ = true;
-            check_stop(stop);
-        }
+        check_hresult(config.As(&lock_), "Get network configuration lock");
+        ComString owner;
+        const auto status = lock_->AcquireWriteLock(0, L"wintun-socks adapter configuration", &owner.value);
+        check_hresult(status, "Acquire network configuration lock");
+        if (status != S_OK) throw std::runtime_error("Network configuration is busy; skipping optional binding changes");
+        locked_ = true;
+        check_stop(stop);
         check_hresult(config->Initialize(nullptr), "Initialize network configuration");
         initialized_ = true;
     }
@@ -76,14 +69,13 @@ ComPtr<INetCfgComponent> find_adapter(INetCfg* config, const GUID& guid) {
     }
     throw std::runtime_error("Created Wintun GUID was not found in network configuration");
 }
-void configure_paths(INetCfg* config, const GUID& guid, bool write, bool ipv6, HANDLE stop) {
+void configure_paths(INetCfg* config, const GUID& guid, bool ipv6, HANDLE stop) {
     check_stop(stop);
     auto adapter = find_adapter(config, guid);
     ComPtr<INetCfgComponentBindings> bindings;
     check_hresult(adapter.As(&bindings), "Get Wintun bindings");
     ComPtr<IEnumNetCfgBindingPath> paths;
     check_hresult(bindings->EnumBindingPaths(EBP_ABOVE, &paths), "Enumerate Wintun binding paths");
-    bool ipv4_found = false, ipv6_found = false;
     for (;;) {
         check_stop(stop);
         ComPtr<INetCfgBindingPath> path;
@@ -98,19 +90,14 @@ void configure_paths(INetCfg* config, const GUID& guid, bool write, bool ipv6, H
         const bool is_ipv4 = _wcsicmp(id.value, L"ms_tcpip") == 0;
         const bool is_ipv6 = _wcsicmp(id.value, L"ms_tcpip6") == 0;
         const bool keep = is_ipv4 || (ipv6 && is_ipv6);
-        ipv4_found |= is_ipv4; ipv6_found |= is_ipv6;
         const auto enabled = path->IsEnabled();
         check_hresult(enabled, "Read Wintun binding state");
-        if (enabled != S_OK && enabled != S_FALSE)
-            throw std::runtime_error("Unexpected Wintun binding state");
         if ((enabled == S_OK) == keep) continue;
-        if (!write) throw std::runtime_error("Wintun binding verification failed: only requested IP protocols should be enabled");
         check_hresult(path->Enable(keep), "Change Wintun binding");
         char text[256]{};
         WideCharToMultiByte(CP_UTF8, 0, id.value, -1, text, sizeof(text), nullptr, nullptr);
         log(std::string("Wintun binding: ") + text + (keep ? " enabled" : " disabled"));
     }
-    if (!ipv4_found || (ipv6 && !ipv6_found)) throw std::runtime_error("Wintun has no requested IP binding; refusing to start the bridge");
 }
 }
 void configure_ip_bindings(const NET_LUID& luid, bool ipv6, HANDLE stop) {
@@ -119,21 +106,15 @@ void configure_ip_bindings(const NET_LUID& luid, bool ipv6, HANDLE stop) {
     const auto error = ConvertInterfaceLuidToGuid(&luid, &guid);
     if (error) fail("ConvertInterfaceLuidToGuid(bindings)", error);
     ComApartment apartment;
-    {
-        NetConfiguration settings;
-        settings.initialize(true, stop);
-        // EnumBindingPaths(EBP_ABOVE) is scoped to the exact adapter GUID.
-        // No component is uninstalled or globally disabled.
-        configure_paths(settings.config.Get(), guid, true, ipv6, stop);
-        check_stop(stop);
-        check_hresult(settings.config->Apply(), "Apply Wintun bindings");
-    }
-    // Reopen the configuration after Apply instead of trusting cached paths.
-    NetConfiguration verification;
-    verification.initialize(false, stop);
-    configure_paths(verification.config.Get(), guid, false, ipv6, stop);
-    log(ipv6 ? "[PASS] Wintun bindings verified: only ms_tcpip + ms_tcpip6 (IPv4/IPv6) enabled" :
-        "[PASS] Wintun bindings verified: only ms_tcpip (IPv4) enabled");
+    NetConfiguration settings;
+    settings.initialize(stop);
+    // EnumBindingPaths(EBP_ABOVE) is scoped to the exact adapter GUID.
+    // No component is uninstalled or globally disabled.
+    configure_paths(settings.config.Get(), guid, ipv6, stop);
+    check_stop(stop);
+    check_hresult(settings.config->Apply(), "Apply Wintun bindings");
+    log(ipv6 ? "Wintun binding configuration requested: IPv4/IPv6 only" :
+        "Wintun binding configuration requested: IPv4 only");
 }
 void disable_adapter_name_services(const NET_LUID& luid) {
     GUID guid{};
@@ -147,14 +128,6 @@ void disable_adapter_name_services(const NET_LUID& luid) {
     // DNS server lists or global DNS Client/NetBT/firewall services.
     error = SetInterfaceDnsSettings(guid, &settings);
     if (error) fail("SetInterfaceDnsSettings(Wintun)", error);
-    DNS_INTERFACE_SETTINGS actual{};
-    actual.Version = DNS_INTERFACE_SETTINGS_VERSION1;
-    error = GetInterfaceDnsSettings(guid, &actual);
-    if (error) fail("GetInterfaceDnsSettings(Wintun)", error);
-    const bool disabled = !actual.RegistrationEnabled && !actual.RegisterAdapterName &&
-        !actual.EnableLLMNR && !actual.QueryAdapterName;
-    FreeInterfaceDnsSettings(&actual);
-    if (!disabled) throw std::runtime_error("Wintun DNS registration/LLMNR/mDNS disabling could not be verified");
-    log("[PASS] Wintun DNS registration, adapter-name queries, LLMNR and mDNS disabled");
+    log("Wintun DNS registration, adapter-name queries, LLMNR and mDNS disable requested");
 }
 }

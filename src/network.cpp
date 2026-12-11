@@ -6,9 +6,6 @@
 #include <cstring>
 
 namespace ws {
-bool preserves_existing_route(const std::optional<RouteSelection>& before, const std::optional<RouteSelection>& after) {
-    return !before || before == after;
-}
 static std::optional<RoutePath> find_route(Endpoint endpoint, NET_IFINDEX interface_index = 0) {
     SOCKADDR_INET destination{};
     if (endpoint.ipv6) destination.Ipv6 = endpoint.sockaddr6();
@@ -20,11 +17,6 @@ static std::optional<RoutePath> find_route(Endpoint endpoint, NET_IFINDEX interf
     if (error) fail("GetBestRoute2", error);
     const auto local = endpoint_from_sockaddr(reinterpret_cast<const sockaddr*>(&source), sizeof(source), 0);
     return RoutePath{endpoint, local, route};
-}
-std::optional<RouteSelection> best_route(Endpoint endpoint) {
-    const auto path = find_route(endpoint);
-    if (!path) return std::nullopt;
-    return RouteSelection{path->source, path->route.InterfaceIndex};
 }
 RoutePath RoutePath::find(Endpoint destination) {
     const auto path = find_route(destination);
@@ -55,7 +47,7 @@ Socket Outbound::socket(int type) const {
 std::vector<Cidr> active_subnets() {
     ULONG size = 16384;
     std::vector<uint8_t> buffer;
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    for (;;) {
         buffer.resize(size);
         auto* first = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
         DWORD e = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, first, &size);
@@ -73,7 +65,6 @@ std::vector<Cidr> active_subnets() {
         }
         return result;
     }
-    throw std::runtime_error("Interface list changed too often while choosing a subnet");
 }
 Cidr choose_private_subnet(std::span<const Cidr> occupied, uint32_t seed) {
     // Address-selection pool only, never a connected route on the adapter.
@@ -124,6 +115,18 @@ static void CALLBACK wintun_log(WINTUN_LOGGER_LEVEL level, DWORD64, LPCWSTR mess
 }
 WintunLogger::WintunLogger() { WintunSetLogger(logging_enabled() ? wintun_log : nullptr); }
 WintunLogger::~WintunLogger() { WintunSetLogger(nullptr); }
+static void configure_adapter_extras(const NET_LUID& luid, bool ipv6, HANDLE stop) {
+    const auto apply = [&](const char* setting, auto&& operation) {
+        check_stop(stop);
+        try { operation(); }
+        catch (const ShutdownRequested&) { throw; }
+        catch (const std::exception& error) { log(std::string("[WARN] ") + setting + ": " + error.what()); }
+        check_stop(stop);
+    };
+    apply("Wintun NetBIOS configuration", [&] { disable_netbios(luid, stop); });
+    apply("Wintun binding configuration", [&] { configure_ip_bindings(luid, ipv6, stop); });
+    apply("Wintun name-service configuration", [&] { disable_adapter_name_services(luid); });
+}
 Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const AdapterOptions& options, HANDLE stop)
     : stop_(stop), ipv6(options.ipv6), skip_as_source(options.skip_as_source && !options.default_route),
       default_route(options.default_route), name(adapter_name(proxy, options.ipv6)) {
@@ -162,13 +165,9 @@ Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const Adapte
         if (!session_) fail("WintunStartSession");
         check_stop(stop_);
         profiles_.capture(luid, true);
-        disable_netbios(luid, stop_);
-        check_stop(stop_);
-        configure_ip_bindings(luid, ipv6, stop_);
+        configure_adapter_extras(luid, ipv6, stop_);
         // Applying bindings can restart the adapter and reset its IP settings.
         configure();
-        check_stop(stop_);
-        disable_adapter_name_services(luid);
         check_stop(stop_);
         profiles_.capture(luid, true);
     } catch (...) {
@@ -254,41 +253,6 @@ std::span<uint8_t> Adapter::allocate_send(size_t size) {
     return {output, size};
 }
 void Adapter::commit_send(std::span<uint8_t> packet) { WintunSendPacket(session_, packet.data()); }
-void Adapter::assert_default(ADDRESS_FAMILY family) const {
-    MIB_IPINTERFACE_ROW own_interface; InitializeIpInterfaceEntry(&own_interface);
-    own_interface.Family = family; own_interface.InterfaceLuid = luid;
-    auto error = GetIpInterfaceEntry(&own_interface);
-    if (error) fail("GetIpInterfaceEntry(Wintun priority)", error);
-    if (own_interface.Metric != interface_metric || own_interface.UseAutomaticMetric)
-        throw std::runtime_error("Wintun interface metric changed unexpectedly");
-    MIB_IPFORWARD_TABLE2* raw = nullptr;
-    DWORD e = GetIpForwardTable2(family, &raw);
-    if (e) fail("GetIpForwardTable2", e);
-    std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> table(raw, FreeMibTable);
-    bool found = false;
-    const uint64_t effective = uint64_t(interface_metric) + default_route_metric;
-    for (ULONG i = 0; i < raw->NumEntries; ++i) {
-        const auto& row = raw->Table[i];
-        if (row.DestinationPrefix.PrefixLength) continue;
-        if (row.InterfaceLuid.Value == luid.Value) {
-            if (row.Metric != default_route_metric) throw std::runtime_error("Wintun default route metric changed unexpectedly");
-            found = true;
-        } else {
-            MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
-            if (GetIfEntry2(&link) != NO_ERROR || link.OperStatus != IfOperStatusUp) continue;
-            MIB_IPINTERFACE_ROW ip; InitializeIpInterfaceEntry(&ip); ip.Family = row.DestinationPrefix.Prefix.si_family; ip.InterfaceLuid = row.InterfaceLuid;
-            e = GetIpInterfaceEntry(&ip);
-            if (e) fail("GetIpInterfaceEntry(priority check)", e);
-            if (!default_route && low_priority_peer(link, ip)) continue;
-            const auto other = uint64_t(row.Metric) + ip.Metric;
-            if (default_route ? other <= effective : other >= effective)
-                throw std::runtime_error(default_route ?
-                    "Wintun must have higher priority than every active existing default route" :
-                    "Wintun must have lower priority than every active external default route");
-        }
-    }
-    if (!found) throw std::runtime_error("Wintun default route is missing");
-}
 void Adapter::raise_interface_metric(ULONG metric) {
     if (default_route || metric <= interface_metric) return;
     std::array<MIB_IPINTERFACE_ROW, 2> original{};
@@ -298,8 +262,6 @@ void Adapter::raise_interface_metric(ULONG metric) {
         row.Family = static_cast<ADDRESS_FAMILY>(i ? AF_INET6 : AF_INET); row.InterfaceLuid = luid;
         const auto error = GetIpInterfaceEntry(&row);
         if (error) fail("GetIpInterfaceEntry(network priority)", error);
-        if (row.Metric != interface_metric || row.UseAutomaticMetric)
-            throw std::runtime_error("Wintun interface metric changed externally");
     }
     size_t changed = 0;
     try {

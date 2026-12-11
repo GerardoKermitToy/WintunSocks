@@ -12,6 +12,36 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
+## Startup without synthetic postcondition gates (2026-12-11)
+
+Removed the fatal before/after default-route snapshot comparison, diagnostic
+IPv4/IPv6 route preservation tests, global proxy/bypass-path equality assertions
+and post-setup priority readbacks. Their unused helpers are removed rather than
+left as dormant startup checks. Native network notifications already reconcile
+changes; ordinary DHCP/VPN/adapter changes must not discard a created Wintun.
+A stale/disappeared metric-override candidate is skipped without modifying or
+adopting it; an existing Wintun default remains unmanaged instead of aborting.
+High external metric baselines clamp to the supported range rather than fail.
+
+NetBIOS, bindings and DNS/name-service hardening are attempted independently and
+are best-effort. Failures are warnings, not adapter teardown. Removed binding/DNS
+readback passes, the WMI discovery/verification retry loops and the timed INetCfg
+lock retry loop; the optional write lock is tried once without waiting. Missing
+NetworkList snapshot access disables ownership tracking rather than startup.
+Required native IP/session/route/bridge failures and stop requests still
+propagate; no errors are converted into false readiness. The DLL/API is unchanged.
+
+The pre-cleanup implementation passed Release/Debug CTest and the serial live
+matrix. The separate adapter-settings script then failed because it searched for
+an old diagnostic log message, not because startup or the settings failed.
+That log-text assertion is removed.
+
+The synthetic adapter-reuse matrix, forced-failure helper executables and their
+production injection APIs were subsequently removed at the user's request.
+Historical test counts below describe earlier revisions, not the current source.
+The final cleanup rebuilt both applications in Release and Debug successfully;
+no test suite or live matrix was rerun.
+
 ## Wintun interface readiness wait (2026-12-11)
 
 The external Wintun API's `WaitForInterface` now waits up to **60,000 ms** instead

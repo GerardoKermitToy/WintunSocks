@@ -55,6 +55,11 @@ tries again. Manual deletion is unnecessary. Before creating the adapter, it
 also removes stale Windows network profiles for that adapter; active and
 unrelated network profiles are preserved.
 
+Windows route changes during setup do not cancel startup. Adapter hardening
+(NetBIOS, protocol bindings and DNS/name-service settings) is best-effort: a
+failure produces a warning in the console build instead of discarding the
+adapter. Required IP, Wintun session and route operations must still succeed.
+
 ## Configuration files and profiles
 
 Keep reusable settings in a UTF-8 INI file; see the ready-to-copy

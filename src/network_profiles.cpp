@@ -226,18 +226,30 @@ void cleanup_stale_network_profiles(std::string_view adapter_alias) noexcept {
     }
 }
 struct NetworkProfiles::Impl {
-    std::vector<std::wstring> original_profiles = subkeys(profiles_path);
-    std::vector<std::wstring> original_signatures = subkeys(signatures_path);
+    std::vector<std::wstring> original_profiles;
+    std::vector<std::wstring> original_signatures;
+    bool snapshot_valid = false;
     std::vector<GUID> owned;
     GUID adapter{};
     bool attached = false;
     bool warned = false;
     uint64_t next_capture = 0;
 };
-NetworkProfiles::NetworkProfiles() : impl_(std::make_unique<Impl>()) {}
+NetworkProfiles::NetworkProfiles() : impl_(std::make_unique<Impl>()) {
+    try {
+        impl_->original_profiles = subkeys(profiles_path);
+        impl_->original_signatures = subkeys(signatures_path);
+        impl_->snapshot_valid = true;
+    } catch (const std::exception& error) {
+        // Without a baseline, do not guess which records are ours. Housekeeping
+        // is optional and must not prevent a usable adapter from starting.
+        log(std::string("[WARN] Network profile snapshot unavailable: ") + error.what());
+    }
+}
 NetworkProfiles::~NetworkProfiles() = default;
 void NetworkProfiles::capture(const NET_LUID& luid, bool force) noexcept {
     try {
+        if (!impl_->snapshot_valid) return;
         if (!force && now_ms() < impl_->next_capture) return;
         impl_->next_capture = now_ms() + 1000;
         GUID adapter{};

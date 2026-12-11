@@ -212,29 +212,6 @@ python -I tests/local_proxy_tests.py
 Additional live suites:
 
 ```powershell
-python -I -W error::SyntaxWarning .\tests\adapter_reuse.py
-```
-
-This loopback-only suite checks create-first setup with enabled/disabled
-same-name IPv4/dual-stack devices, fresh addresses/routes on the new adapter,
-real TCP/UDP reflection, native-client name collisions, duplicate running
-instances (including cross-EXE duplicates), and unrelated enabled/disabled
-Wintun devices. The live-only `adapter-create-retry` helper forces the first
-create to fail, then exercises real removal/recreation of enabled, disabled and
-busy same-name fixtures; it is built with the tests but never registered in CTest.
-Both EXEs in Release/Debug are covered by default; `--configs`, `--apps` and
-`--cases` narrow the matrix (`--cases retry` selects only the forced-failure path).
-`--cases networklist` verifies stale NetworkList removal at readiness, before
-shutdown, with absent/enabled/disabled same-name adapters. It backs up the
-registry snapshot under the artifact directory, seeds only isolated profiles and
-signatures, preserves ambiguous/managed/foreign records and checks exact snapshot
-restoration after fixture cleanup. Duplicate-instance cases also confirm that a
-rejected process cannot clean profiles before acquiring the mutex.
-Only its own temporary devices, synthetic registry fixtures and documentation-
-address host routes are changed; no preferred-default fixture or remote traffic
-is used. Artifacts stay under `build/adapter-reuse-*`.
-
-```powershell
 .\tests\adapter_settings.ps1
 ```
 

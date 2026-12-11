@@ -15,7 +15,6 @@ struct Devices {
     Devices() { if (handle == INVALID_HANDLE_VALUE) fail("Enumerate Wintun adapters"); }
     ~Devices() { SetupDiDestroyDeviceInfoList(handle); }
 };
-}
 void remove_adapter_by_name(LPCWSTR name) {
     Devices devices;
     for (DWORD i = 0;; ++i) {
@@ -40,12 +39,13 @@ void remove_adapter_by_name(LPCWSTR name) {
         return;
     }
 }
-WINTUN_ADAPTER_HANDLE create_adapter(LPCWSTR name, AdapterCreateApi api) {
-    auto adapter = api.create(name, adapter_tunnel_type, nullptr);
+}
+WINTUN_ADAPTER_HANDLE create_adapter(LPCWSTR name) {
+    auto adapter = WintunCreateAdapter(name, adapter_tunnel_type, nullptr);
     if (adapter) return adapter;
-    try { api.remove(name); }
+    try { remove_adapter_by_name(name); }
     catch (const std::exception& error) { log(std::string("Wintun removal: ") + error.what()); }
-    adapter = api.create(name, adapter_tunnel_type, nullptr);
+    adapter = WintunCreateAdapter(name, adapter_tunnel_type, nullptr);
     if (!adapter) fail("WintunCreateAdapter (administrator required)");
     return adapter;
 }

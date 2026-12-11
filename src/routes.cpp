@@ -1,7 +1,6 @@
 #include "network.hpp"
 #include <algorithm>
 #include <cstring>
-#include <sstream>
 
 namespace ws {
 namespace {
@@ -16,31 +15,7 @@ bool same_route(const MIB_IPFORWARD_ROW2& left, const MIB_IPFORWARD_ROW2& right)
         left.DestinationPrefix.PrefixLength == right.DestinationPrefix.PrefixLength &&
         same_address(left.DestinationPrefix.Prefix, right.DestinationPrefix.Prefix) && same_address(left.NextHop, right.NextHop);
 }
-std::vector<std::string> snapshot_defaults(NET_IFINDEX exclude, const RouteChanges* changes = nullptr) {
-    MIB_IPFORWARD_TABLE2* raw = nullptr;
-    const auto error = GetIpForwardTable2(AF_UNSPEC, &raw);
-    if (error) fail("GetIpForwardTable2", error);
-    std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> table(raw, FreeMibTable);
-    std::vector<std::string> result;
-    for (ULONG i = 0; i < raw->NumEntries; ++i) {
-        const auto& row = raw->Table[i];
-        if (row.DestinationPrefix.PrefixLength || (exclude && row.InterfaceIndex == exclude)) continue;
-        std::ostringstream text;
-        text << row.InterfaceLuid.Value << ':' << row.InterfaceIndex << ':' <<
-            (changes ? changes->original_metric(row) : row.Metric) << ':' << row.Protocol << ':' << row.NextHop.si_family << ':';
-        if (row.NextHop.si_family == AF_INET) text << row.NextHop.Ipv4.sin_addr.s_addr;
-        else {
-            for (auto c : row.NextHop.Ipv6.sin6_addr.u.Byte) text << static_cast<unsigned>(c) << '.';
-            text << '%' << row.NextHop.Ipv6.sin6_scope_id;
-        }
-        result.push_back(text.str());
-    }
-    std::sort(result.begin(), result.end());
-    return result;
 }
-}
-std::vector<std::string> default_routes(NET_IFINDEX exclude) { return snapshot_defaults(exclude); }
-std::vector<std::string> RouteChanges::original_defaults(NET_IFINDEX exclude) const { return snapshot_defaults(exclude, this); }
 std::vector<Endpoint> parse_bypass_addresses(std::string_view text) {
     std::vector<Endpoint> result;
     for (;;) {
@@ -64,9 +39,9 @@ std::vector<Endpoint> parse_bypass_addresses(std::string_view text) {
 RouteMetrics choose_route_metrics(ULONG max_interface_metric, uint64_t max_default_metric, bool preferred) {
     if (preferred) return {1, 0}; // Real /0 defaults; competing metrics are journaled separately.
     constexpr uint64_t maximum = 0x7fffffff;
-    if (max_default_metric > maximum - 1000 || uint64_t(max_interface_metric) > maximum - 1000)
-        throw std::runtime_error("Existing metrics are too large to assign a safe lower-priority route");
-    const auto metric = static_cast<ULONG>(std::max({uint64_t(5000), uint64_t(max_interface_metric) + 1000, max_default_metric + 1000}));
+    // Clamp to Windows' metric range instead of rejecting high-metric networks.
+    const auto baseline = std::max(uint64_t(max_interface_metric), std::min(max_default_metric, maximum));
+    const auto metric = static_cast<ULONG>(std::max(uint64_t(5000), std::min(maximum, baseline + 1000)));
     return {metric, metric};
 }
 bool low_priority_peer(const MIB_IF_ROW2& link, const MIB_IPINTERFACE_ROW& ip) {
@@ -110,6 +85,7 @@ RouteMetrics active_route_metrics(bool ipv6, bool preferred, NET_LUID excluded, 
         MIB_IPINTERFACE_ROW ip; InitializeIpInterfaceEntry(&ip);
         ip.Family = row.DestinationPrefix.Prefix.si_family; ip.InterfaceLuid = row.InterfaceLuid;
         error = api.ip(&ip);
+        if (error == ERROR_NOT_FOUND || error == ERROR_FILE_NOT_FOUND || error == ERROR_INVALID_PARAMETER) continue;
         if (error) fail("GetIpInterfaceEntry(metrics)", error);
         if (!low_priority_peer(link, ip)) max_default = std::max(max_default, uint64_t(row.Metric) + ip.Metric);
     }
@@ -143,12 +119,6 @@ MIB_IPFORWARD_ROW2 proxy_bypass_route(const Outbound& outbound) {
     if (!outbound.index || outbound.route.InterfaceIndex != outbound.index)
         throw std::runtime_error("Proxy bypass requires the original route, source and interface");
     return bypass_route({outbound.proxy, outbound.source, outbound.route});
-}
-void RoutePath::assert_preserved() const {
-    const auto selected = RoutePath::find(destination);
-    if (selected.source != source || selected.route.InterfaceIndex != route.InterfaceIndex ||
-            selected.route.InterfaceLuid.Value != route.InterfaceLuid.Value || !same_address(selected.route.NextHop, route.NextHop))
-        throw std::runtime_error("Bypass did not preserve the original interface, source and next hop for " + destination.ip());
 }
 bool RouteChanges::add(const MIB_IPFORWARD_ROW2& row) {
     // All potentially throwing storage growth must precede the native mutation.
@@ -200,19 +170,23 @@ void RouteChanges::replace_created(std::span<const MIB_IPFORWARD_ROW2> desired) 
         it = changes_.erase(it); // absent or externally changed rows are not ours
     }
 }
-void RouteChanges::set_metric(const MIB_IPFORWARD_ROW2& original, ULONG metric) {
-    if (metric == original.Metric) return;
+bool RouteChanges::set_metric(const MIB_IPFORWARD_ROW2& original, ULONG metric) {
+    if (metric == original.Metric) return false;
     changes_.reserve(changes_.size() + 1);
     auto current = original;
     auto error = api_.get(&current);
+    if (error == ERROR_NOT_FOUND) return false;
     if (error) fail("GetIpForwardEntry2(before override)", error);
-    if (current.Metric != original.Metric || current.Protocol != original.Protocol)
-        throw std::runtime_error("Default route changed before its metric could be overridden");
+    // A concurrent DHCP/VPN edit is not a startup failure. Leave that row alone;
+    // its native notification will reconcile the current table on the event loop.
+    if (current.Metric != original.Metric || current.Protocol != original.Protocol) return false;
     auto replacement = current;
     replacement.Metric = metric;
     error = api_.set(&replacement);
+    if (error == ERROR_NOT_FOUND) return false;
     if (error) fail("SetIpForwardEntry2(default override)", error);
     changes_.push_back({current, metric, false});
+    return true;
 }
 ULONG RouteChanges::original_metric(const MIB_IPFORWARD_ROW2& row) const {
     auto metric = row.Metric;
@@ -335,7 +309,6 @@ void Routes::preserve_route(const RoutePath& original) {
     if (row.InterfaceLuid.Value == adapter_.luid.Value || row.InterfaceIndex == adapter_.index)
         throw std::runtime_error("Route bypass cannot use Wintun");
     bypasses_.add(row);
-    original.assert_preserved();
     log("Bypass route: " + original.destination.ip() + "/" + std::to_string(row.DestinationPrefix.PrefixLength) +
         " -> original ifIndex=" + std::to_string(row.InterfaceIndex));
 }
@@ -358,10 +331,11 @@ void Routes::prefer_over_existing(ADDRESS_FAMILY family) {
         MIB_IPINTERFACE_ROW ip; InitializeIpInterfaceEntry(&ip);
         ip.Family = family; ip.InterfaceLuid = row.InterfaceLuid;
         const auto metric_error = GetIpInterfaceEntry(&ip);
+        if (metric_error == ERROR_NOT_FOUND || metric_error == ERROR_FILE_NOT_FOUND || metric_error == ERROR_INVALID_PARAMETER) continue;
         if (metric_error) fail("GetIpInterfaceEntry(default override)", metric_error);
         const auto metric = preferred_route_metric(row.Metric, ip.Metric);
         if (metric == row.Metric) continue;
-        overrides_.set_metric(row, metric);
+        if (!overrides_.set_metric(row, metric)) continue;
         log("Temporary default override: ifIndex=" + std::to_string(row.InterfaceIndex) +
             (family == AF_INET6 ? " IPv6" : " IPv4") + " route_metric=" + std::to_string(row.Metric) + " -> " + std::to_string(metric));
     }
@@ -380,8 +354,7 @@ void Routes::add_default(ADDRESS_FAMILY family) {
     row.DestinationPrefix.PrefixLength = 0;
     row.NextHop.si_family = family;
     row.Metric = adapter_.default_route_metric; row.Protocol = MIB_IPPROTO_NETMGMT;
-    if (!changes_.add(row)) throw std::runtime_error("Wintun default route already exists; refusing to adopt it");
-    adapter_.assert_default(family);
+    changes_.add(row); // An existing route is usable but is never adopted for cleanup.
 }
 void Routes::refresh_priority() {
     if (adapter_.default_route) {
@@ -392,8 +365,6 @@ void Routes::refresh_priority() {
         // external baseline instead of triggering an endless metric arms race.
         adapter_.raise_interface_metric(active_route_metrics(adapter_.ipv6, false, adapter_.luid).interface_metric);
     }
-    adapter_.assert_default();
-    if (adapter_.ipv6) adapter_.assert_default(AF_INET6);
 }
 std::optional<Outbound> Routes::refresh(std::span<const Endpoint> bypass_addresses) {
     const auto selected = find_external_route(outbound_.proxy, adapter_.luid, overrides_, bypasses_, &outbound_);
@@ -413,7 +384,6 @@ std::optional<Outbound> Routes::refresh(std::span<const Endpoint> bypass_address
     }
     refresh_priority();
     if (!selected) return std::nullopt;
-    for (const auto& path : paths) path.assert_preserved();
     outbound_ = {selected->destination, selected->source, selected->route.InterfaceIndex, selected->route};
     return outbound_;
 }

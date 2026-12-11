@@ -353,11 +353,26 @@ void test_routes(const std::function<void(bool, const char*)>& check) {
         {
             ws::RouteChanges changes(fake.api());
             auto stale = old4; stale.Metric = 9;
-            throws([&] { changes.set_metric(stale, 2); }, "override refuses a stale route snapshot");
+            check(!changes.set_metric(stale, 2), "stale metric snapshot is skipped instead of aborting startup");
             fake.fail_get = fake.gets + 1;
             throws([&] { changes.set_metric(old4, 2); }, "lookup failure precedes any native mutation");
         }
-        check(fake.rows[0].Metric == 0 && fake.sets == 0, "rejected overrides do not claim ownership or modify the old route");
+        check(fake.rows[0].Metric == 0 && fake.sets == 0, "skipped overrides do not claim ownership or modify the old route");
+    }
+    for (const bool protocol : {false, true}) {
+        FakeRoutes fake; fake.rows = {old4};
+        if (protocol) fake.rows[0].Protocol = MIB_IPPROTO_LOCAL;
+        else fake.rows[0].Metric = 9;
+        {
+            ws::RouteChanges changes(fake.api());
+            check(!changes.set_metric(old4, 2), "concurrent metric/owner changes are skipped without rejecting setup");
+        }
+        check(fake.sets == 0 && fake.removes == 0, "a raced default remains externally owned and unchanged on cleanup");
+    }
+    {
+        FakeRoutes fake;
+        ws::RouteChanges changes(fake.api());
+        check(!changes.set_metric(old4, 2) && fake.sets == 0, "a default removed during setup is skipped without recreating it");
     }
     {
         FakeRoutes fake; fake.rows = {old4};

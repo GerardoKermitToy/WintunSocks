@@ -76,7 +76,10 @@ void set_disabled(IWbemServices* services, IWbemClassObject* configuration) {
         &output, nullptr), "SetTcpipNetbios(Wintun)");
     if (!output) throw std::runtime_error("SetTcpipNetbios returned no result");
     const auto result = wmi_uint32(output.Get(), L"ReturnValue");
-    if (result == 1) throw std::runtime_error("Disabling NetBIOS requires a Windows restart; refusing to start the bridge");
+    if (result == 1) {
+        log("[WARN] Windows reports a restart is required to finish disabling NetBIOS");
+        return;
+    }
     if (result != 0) throw std::runtime_error("SetTcpipNetbios(Wintun) failed, WMI return code=" + std::to_string(result));
 }
 }
@@ -107,30 +110,11 @@ void disable_netbios(const NET_LUID& luid, HANDLE stop) {
         nullptr, nullptr, &services), "Connect to local WMI(NetBIOS)");
     check_hresult(CoSetProxyBlanket(services.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
         RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE), "Set WMI proxy security");
-    // Newly created adapters can take a moment to appear in the WMI provider.
-    ComPtr<IWbemClassObject> configuration;
-    const auto discovery_deadline = now_ms() + 10000;
-    do {
-        check_stop(stop);
-        configuration = find_configuration(services.Get(), query);
-        if (configuration) break;
-        wait_interruptible(stop, 100);
-    } while (now_ms() < discovery_deadline);
-    if (!configuration) throw std::runtime_error("Wintun configuration did not appear in WMI; cannot disable NetBIOS");
+    const auto configuration = find_configuration(services.Get(), query);
+    if (!configuration) throw std::runtime_error("Wintun is not yet visible in WMI; skipping optional NetBIOS configuration");
     if (wmi_uint32(configuration.Get(), L"TcpipNetbiosOptions") != 2)
         set_disabled(services.Get(), configuration.Get());
-    // A successful method return alone is insufficient: read a fresh instance.
-    const auto verification_deadline = now_ms() + 5000;
-    do {
-        check_stop(stop);
-        configuration = find_configuration(services.Get(), query);
-        if (configuration && wmi_uint32(configuration.Get(), L"TcpipNetbiosOptions") == 2) {
-            log("[PASS] NetBIOS over TCP/IP disabled on Wintun ifIndex=" + std::to_string(index) +
-                " (TcpipNetbiosOptions=2)");
-            return;
-        }
-        wait_interruptible(stop, 100);
-    } while (now_ms() < verification_deadline);
-    throw std::runtime_error("Could not verify TcpipNetbiosOptions=2 on Wintun; refusing to start the bridge");
+    check_stop(stop);
+    log("NetBIOS over TCP/IP disable requested on Wintun ifIndex=" + std::to_string(index));
 }
 }
