@@ -1,4 +1,4 @@
-// Production TCP bridge regression: memory-only adapter and loopback-only
+// Production TCP bridge regressions: memory-only adapter and loopback-only
 // SOCKS5 CONNECT fixture. No FIN/half-close scenarios or PCB ownership checks.
 #include "socks.hpp"
 #include <algorithm>
@@ -57,10 +57,10 @@ void write32(uint8_t* bytes, uint32_t value) { value = htonl(value); memcpy(byte
 struct LoopbackProxy {
     ws::Socket listener, peer;
     ws::Endpoint endpoint, target;
-    ws::Bytes input, output;
+    ws::Bytes input, output, uploaded;
     size_t sent = 0;
     unsigned stage = 0;
-    bool closed = false;
+    bool closed = false, hold_connect_reply = false;
     LoopbackProxy(bool transport6, bool target6)
         : listener(::socket(transport6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP)),
           endpoint(transport6 ? ws::Endpoint::v6(ws::parse_ipv6("::1")) : ws::Endpoint{ws::parse_ipv4("127.0.0.1"), 0}),
@@ -111,8 +111,8 @@ struct LoopbackProxy {
             check(std::equal(request.begin(), request.end(), input.begin()), "CONNECT carries the exact original destination");
             consume(request.size()); queue(ws::socks_request(0, endpoint)); stage = 2;
         }
-        if (stage == 2) check(input.empty(), "idle regression sends no client application payload");
-        if (sent < output.size()) {
+        if (stage == 2) { uploaded.insert(uploaded.end(), input.begin(), input.end()); input.clear(); }
+        if (sent < output.size() && !(hold_connect_reply && stage == 2)) {
             const auto size = send(peer.get(), reinterpret_cast<const char*>(output.data() + sent), static_cast<int>(output.size() - sent), 0);
             if (size == SOCKET_ERROR) check(WSAGetLastError() == WSAEWOULDBLOCK, "nonblocking fixture send");
             else { check(size > 0, "nonzero fixture send"); sent += size; }
@@ -123,18 +123,23 @@ struct LoopbackProxy {
 struct Client {
     ws::MemoryAdapter& adapter;
     bool ipv6, established = false, reset = false;
-    uint32_t sequence = 100000, next_receive = 0;
+    uint32_t sequence = 100000, next_receive = 0, acknowledged = 100000, window = 0;
+    uint16_t syn_window = 0;
+    std::optional<uint8_t> offered_scale, receive_scale;
     ws::Bytes received;
     std::map<uint32_t, ws::Bytes> pending;
-    Client(ws::MemoryAdapter& adapter, bool ipv6) : adapter(adapter), ipv6(ipv6) {}
+    Client(ws::MemoryAdapter& adapter, bool ipv6, std::optional<uint8_t> scale = {})
+        : adapter(adapter), ipv6(ipv6), offered_scale(scale) {}
     ws::Endpoint local() const { return ipv6 ? ws::Endpoint::v6(adapter.address6, 42000) : ws::Endpoint{adapter.address, 42000}; }
-    void packet(uint8_t flags, uint32_t acknowledgement) {
+    void packet(uint8_t flags, uint32_t acknowledgement, std::span<const uint8_t> payload = {}) {
         const size_t ip_size = ipv6 ? 40 : 20;
-        ws::Bytes bytes(ip_size + 20);
+        const bool scale_option = (flags & 2) && offered_scale.has_value();
+        const size_t tcp_size = scale_option ? 24 : 20;
+        ws::Bytes bytes(ip_size + tcp_size + payload.size());
         const auto source = local(), target = destination(ipv6);
         if (ipv6) {
             bytes[0] = 0x60; bytes[6] = 6; bytes[7] = 64;
-            ws::write_be16(bytes.data() + 4, 20);
+            ws::write_be16(bytes.data() + 4, static_cast<uint16_t>(tcp_size + payload.size()));
             std::copy(source.address6.begin(), source.address6.end(), bytes.begin() + 8);
             std::copy(target.address6.begin(), target.address6.end(), bytes.begin() + 24);
         } else {
@@ -146,12 +151,22 @@ struct Client {
         auto tcp = std::span(bytes).subspan(ip_size);
         ws::write_be16(tcp.data(), source.port); ws::write_be16(tcp.data() + 2, target.port);
         write32(tcp.data() + 4, sequence); write32(tcp.data() + 8, acknowledgement);
-        tcp[12] = 0x50; tcp[13] = flags; ws::write_be16(tcp.data() + 14, 65535);
+        tcp[12] = static_cast<uint8_t>((tcp_size / 4) << 4); tcp[13] = flags;
+        ws::write_be16(tcp.data() + 14, 65535);
+        if (scale_option) { tcp[20] = 1; tcp[21] = 3; tcp[22] = 3; tcp[23] = *offered_scale; }
+        std::copy(payload.begin(), payload.end(), tcp.begin() + static_cast<ptrdiff_t>(tcp_size));
         ws::write_be16(tcp.data() + 16, ws::transport_checksum(source, target, 6, tcp));
         adapter.input.push_back(std::move(bytes));
     }
     void start() { packet(2, 0); ++sequence; }
     void acknowledge() { packet(0x10, next_receive); }
+    void upload(std::span<const uint8_t> bytes) {
+        while (!bytes.empty()) {
+            const auto part = bytes.first(std::min<size_t>(1460, bytes.size()));
+            packet(0x18, next_receive, part); sequence += static_cast<uint32_t>(part.size());
+            bytes = bytes.subspan(part.size());
+        }
+    }
     void consume() {
         for (const auto& bytes : adapter.emitted) {
             const size_t ip_size = ipv6 ? 40 : size_t(bytes[0] & 15) * 4;
@@ -161,13 +176,31 @@ struct Client {
             const auto seq = read32(tcp.data() + 4);
             const uint8_t flags = tcp[13];
             if (flags & 4) { reset = true; continue; }
-            check(!(flags & 1), "no FIN/half-close in idle regression");
-            if ((flags & 0x12) == 0x12 && !established) {
-                check(read32(tcp.data() + 8) == sequence, "SYN acknowledgement");
-                next_receive = seq + 1; established = true; acknowledge();
-            }
+            check(!(flags & 1), "no FIN/half-close in TCP regressions");
             const size_t header = size_t(tcp[12] >> 4) * 4;
             check(header >= 20 && header <= tcp.size(), "emitted TCP data offset");
+            if ((flags & 0x12) == 0x12 && !established) {
+                check(read32(tcp.data() + 8) == sequence, "SYN acknowledgement");
+                syn_window = ws::read_be16(tcp.data() + 14);
+                for (size_t offset = 20; offset < header;) {
+                    const auto kind = tcp[offset];
+                    if (!kind) break;
+                    if (kind == 1) { ++offset; continue; }
+                    check(offset + 2 <= header && tcp[offset + 1] >= 2 && offset + tcp[offset + 1] <= header,
+                        "valid SYN-ACK option length");
+                    if (kind == 3) {
+                        check(tcp[offset + 1] == 3 && tcp[offset + 2] <= 14 && !receive_scale,
+                            "valid unique SYN-ACK window scale");
+                        receive_scale = tcp[offset + 2];
+                    }
+                    offset += tcp[offset + 1];
+                }
+                next_receive = seq + 1; established = true; acknowledge();
+            }
+            if (flags & 0x10) {
+                acknowledged = read32(tcp.data() + 8);
+                window = uint32_t(ws::read_be16(tcp.data() + 14)) << ((flags & 2) ? 0 : receive_scale.value_or(0));
+            }
             const auto payload = tcp.subspan(header);
             if (!payload.empty()) pending.insert_or_assign(seq, ws::Bytes(payload.begin(), payload.end()));
             while (!pending.empty() && pending.begin()->first <= next_receive) {
@@ -190,9 +223,9 @@ struct Fixture {
     ws::ProxyConfig config;
     ws::Bridge bridge;
     Client client;
-    Fixture(bool transport6, bool target6)
+    Fixture(bool transport6, bool target6, std::optional<uint8_t> scale = {})
         : proxy(transport6, target6), config{transport6 ? "::1" : "127.0.0.1", proxy.endpoint.port, {}, {}, false},
-          bridge(adapter, config, ws::Outbound::find(proxy.endpoint), stop.value), client(adapter, target6) {}
+          bridge(adapter, config, ws::Outbound::find(proxy.endpoint), stop.value), client(adapter, target6, scale) {}
     void turn() { proxy.pump(); bridge.step(); client.consume(); bridge.wait(1); proxy.pump(); }
     void settle() { for (int i = 0; i < 8; ++i) turn(); }
     template<class Predicate> void until(Predicate predicate) {
@@ -216,6 +249,67 @@ void test_empty_idle() {
     fixture.bridge.set_outbound(std::nullopt); fixture.bridge.step();
     check(fixture.bridge.wait_timeout() == INFINITE,
         "an unavailable network waits for a native event rather than retrying or probing");
+}
+void test_window_scale(bool transport6, bool target6, bool scaled) {
+    ws::tcp_test_clock = 1000;
+    Fixture fixture(transport6, target6, scaled ? std::optional<uint8_t>{uint8_t{7}} : std::nullopt);
+    // Hold application-level SOCKS readiness so the actual bridge must retain
+    // the complete upload and cannot reopen its receive window via tcp_recved.
+    fixture.proxy.hold_connect_reply = true;
+    fixture.client.start();
+    fixture.until([&] { return fixture.client.established && fixture.proxy.stage == 2; });
+    check(fixture.client.syn_window == 65535, "SYN-ACK window is never scaled");
+    if (scaled) check(fixture.client.receive_scale == 14, "SYN-ACK negotiates the full protocol window-scale range");
+    else check(!fixture.client.receive_scale, "legacy SYN receives no unsolicited window-scale option");
+
+    ws::Bytes bytes(scaled ? 2 * 1024 * 1024 : 60000);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 19 + i / 251);
+    constexpr size_t prefix = 2920;
+    fixture.client.upload(std::span(bytes).first(prefix));
+    fixture.until([&] { return fixture.client.acknowledged == fixture.client.sequence; });
+    const uint32_t capacity = scaled ? (65535u << 14) : 65535u;
+    const uint32_t window_unit = scaled ? (1u << 14) : 1u;
+    check(fixture.client.window <= capacity - prefix &&
+        capacity - prefix - fixture.client.window < window_unit,
+        "post-handshake window uses the negotiated scale and accounts for retained bytes");
+
+    const auto rest = std::span(bytes).subspan(prefix);
+    const auto gap_sequence = fixture.client.sequence;
+    if (scaled) {
+        // A missing first segment makes lwIP assemble a receive chain larger
+        // than 64 KiB. Its native split_64k path must deliver every suffix.
+        fixture.client.sequence += 1460;
+        fixture.client.upload(rest.subspan(1460));
+        fixture.turn();
+        check(fixture.client.acknowledged == gap_sequence, "out-of-order tail cannot acknowledge the missing prefix");
+        const auto end_sequence = fixture.client.sequence;
+        fixture.client.sequence = gap_sequence;
+        fixture.client.upload(rest.first(1460));
+        fixture.client.sequence = end_sequence;
+    } else fixture.client.upload(rest);
+    fixture.until([&] { return fixture.client.acknowledged == fixture.client.sequence; });
+    check(fixture.bridge.metrics().tcp_up == 0 && fixture.proxy.uploaded.empty(),
+        "queued upload stays owned until SOCKS CONNECT succeeds");
+    const auto blocked_window = fixture.client.window;
+    check(blocked_window <= capacity - bytes.size() &&
+        capacity - bytes.size() - blocked_window < window_unit,
+        "receive window shrinks without 16-bit wrap or premature tcp_recved");
+
+    fixture.proxy.hold_connect_reply = false;
+    fixture.until([&] { return fixture.proxy.uploaded.size() == bytes.size(); });
+    fixture.settle();
+    check(fixture.proxy.uploaded == bytes && fixture.bridge.metrics().tcp_up == bytes.size(),
+        "queued and reordered upload reaches SOCKS exactly once and in order");
+    check(fixture.client.window > blocked_window && fixture.client.window <= capacity,
+        "successful Winsock sends reopen the negotiated receive window");
+
+    const ws::Bytes reply(90000, 0x9d);
+    fixture.proxy.queue(reply);
+    fixture.until([&] { fixture.client.acknowledge(); return fixture.client.received.size() == reply.size(); });
+    check(fixture.client.received == reply && fixture.bridge.metrics().tcp_down == reply.size(),
+        "downstream transfer still progresses with scaled or legacy peer windows");
+    std::printf("PASS TCP window %s: proxy IPv%d, target IPv%d\n", scaled ? "scaled" : "legacy",
+        transport6 ? 6 : 4, target6 ? 6 : 4);
 }
 enum class Activity { Progress, Idle, DuplicateAck };
 void test_idle_activity(bool transport6, bool target6, Activity activity) {
@@ -269,6 +363,8 @@ int main() {
         ws::set_logging_enabled(false); ws::Winsock winsock;
         test_empty_idle();
         for (const bool transport6 : {false, true}) for (const bool target6 : {false, true}) {
+            test_window_scale(transport6, target6, true);
+            test_window_scale(transport6, target6, false);
             test_idle_activity(transport6, target6, Activity::Progress);
             test_idle_activity(transport6, target6, Activity::Idle);
             test_idle_activity(transport6, target6, Activity::DuplicateAck);

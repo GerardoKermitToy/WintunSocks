@@ -12,6 +12,38 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
+## TCP window scaling without a smaller window cap (2026-12-11)
+
+The private lwIP stack now negotiates RFC 7323 Window Scale. Its receive window
+uses the protocol's full representable range: `TCP_RCV_SCALE=14` and
+`TCP_WND=65535<<14` (1,073,725,440 bytes). There is no 1 MiB application cap.
+The SYN/SYN-ACK window remains unscaled; clients without the option retain a
+maximum 65,535-byte window. Downstream `TCP_SND_BUF` stays at 65,535 bytes, and
+Windows TCP sockets to the SOCKS proxy negotiate their own independent windows.
+No receive buffer of the advertised size is preallocated; substantial memory
+growth and allocation failure under backpressure remain possible.
+
+The production-bridge `tcp` regressions now parse SYN-ACK options and window
+fields. Across all proxy/target IPv4/IPv6 combinations, they check scaling and
+legacy fallback, post-handshake window quantization/accounting, a 2 MiB upload
+with an out-of-order gap, complete retention until SOCKS CONNECT readiness,
+byte-exact delivery without truncation/duplication, receive-window reopening
+only after accepted Winsock sends, and a 90,000-byte downstream response.
+Existing ACK-driven idle tests remain. The new negotiation test failed against
+the original unscaled configuration before enabling the feature.
+
+Both applications and all test targets rebuilt without compiler warnings/errors.
+The full Release and Debug runs passed **10/10 CTest suites each** with the
+protocol-maximum window. After increasing the reordered upload to 2 MiB, the
+final `tcp` suite was rebuilt and passed again in both configurations.
+`git diff --check` passed. The lwIP submodule and Wintun DLL/driver are unchanged.
+
+These tests use a memory-only adapter and loopback SOCKS fixture, with no real
+Wintun adapters, route changes, DNS or remote targets. They exercise large-window
+negotiation and transfers larger than 64 KiB, not a 1 GiB allocation stress test.
+No live Wintun workload, CPU profiling or comparative throughput measurement was
+performed for this change; it does not establish a fix for upload CPU spikes.
+
 ## Event-driven idle without periodic sweeps (2026-12-11)
 
 Removed the blanket 250 ms bridge wake/all-flow sweep and once-per-second

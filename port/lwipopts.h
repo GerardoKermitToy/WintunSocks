@@ -45,7 +45,12 @@
 #define IP_REASS_FREE_OLDEST 0
 #define IP_REASS_MAXAGE 15
 #define TCP_MSS 1460
-#define TCP_WND 65535
+// Use the full RFC 7323 receive-window range, with no smaller application cap.
+// Peers without scaling retain 65535; receive storage still grows on demand.
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 14
+#define TCP_WND (0xFFFFU << TCP_RCV_SCALE)
+// Keep downstream buffering unchanged; raw-API writes still use 16-bit chunks.
 #define TCP_SND_BUF 65535
 // Keep only lwIP's 16-bit send-queue representation boundary, not a small quota.
 #define TCP_SND_QUEUELEN 0xffff
@@ -53,7 +58,6 @@
 #define TCP_OOSEQ_MAX_BYTES 0
 #define TCP_OOSEQ_MAX_PBUFS 0
 #define TCP_LISTEN_BACKLOG 0
-#define LWIP_WND_SCALE 0
 // With MEMP_MEM_MALLOC=1, PCB/segment/pbuf pools allocate from the heap;
 // MEMP_NUM_* and PBUF_POOL_SIZE are not capacity limits and need no overrides.
 #define PBUF_POOL_BUFSIZE 1600

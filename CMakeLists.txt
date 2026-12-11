@@ -107,8 +107,8 @@ if(BUILD_TESTING)
   target_compile_options(loopback-tests PRIVATE /W4 /permissive- /utf-8)
   add_test(NAME loopback COMMAND loopback-tests)
   set_tests_properties(loopback PROPERTIES TIMEOUT 30)
-  # TCP idle regressions: production bridge with a memory adapter, loopback
-  # CONNECT proxy and test-only bridge clock. No half-close/PCB ownership tests.
+  # TCP window/idle regressions: production bridge with a memory adapter,
+  # loopback CONNECT proxy and test-only clock. No half-close/PCB ownership tests.
   add_executable(tcp-tests tests/tcp_bridge_tests.cpp src/pbuf_queue.cpp)
   target_link_libraries(tcp-tests PRIVATE proxy_support lwip)
   target_compile_options(tcp-tests PRIVATE /W4 /permissive- /utf-8)

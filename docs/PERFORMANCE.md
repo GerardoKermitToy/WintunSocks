@@ -83,6 +83,34 @@ this is not a guarantee of infinite resources.
   leaves live data owned and can be retried. `FormatMessage` output is RAII-owned
   even if copying its text throws.
 
+## TCP receive window
+
+The private lwIP stack negotiates RFC 7323 Window Scale with local TCP clients.
+`port/lwipopts.h` enables `LWIP_WND_SCALE`, sets `TCP_RCV_SCALE=14` and uses the
+full representable receive window: `TCP_WND = 65,535 << 14`, or **1,073,725,440
+bytes** (just under 1 GiB). There is no smaller application-imposed window cap.
+The 16-bit header field represents this window in 16 KiB units; SYN/SYN-ACK
+window fields themselves are never scaled. Clients that omit Window Scale
+continue to use an unscaled receive window of at most 65,535 bytes.
+
+This is the **local client → Wintun → lwIP** receive window, not the independently
+negotiated Windows TCP connection to the SOCKS proxy. It is a build-time setting,
+not a CLI/INI option or adaptive receive-window autotuning. Existing connections
+must be re-established with the rebuilt application to negotiate scaling.
+Downstream `TCP_SND_BUF` remains 65,535 bytes, and raw-API writes / `tcp_recved`
+use bounded 16-bit chunks. Queued upload pbufs remain owned until Winsock accepts
+their bytes; only then does `tcp_recved` restore receive capacity. The large
+advertised window permits substantial per-flow memory growth under backpressure;
+storage is allocated on demand, not eagerly reserved as a 1 GiB buffer. Real
+allocation/socket failures and memory exhaustion remain possible.
+
+The `tcp` suite checks scaled and legacy SYN negotiation, unscaled SYN-ACK
+windows, post-handshake window accounting, a reordered 2 MiB upload retained
+until SOCKS readiness, exact delivery and window reopening, and downstream
+progress across all four proxy/target IPv4/IPv6 combinations. It uses only a
+memory adapter and loopback SOCKS proxy. These are correctness checks, not a
+WAN throughput benchmark or evidence that scaling resolves CPU-load spikes.
+
 ## Memory regression tests
 
 `ctest --preset release -R '^memory$'` (and the Debug preset) exercises real

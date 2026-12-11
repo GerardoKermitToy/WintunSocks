@@ -124,10 +124,13 @@ resources without starting either application. `app-build-metadata` verifies
 application PDBs, filename-only CodeView references and DLL runtime imports.
 The resolver tests inject native calls rather than performing real DNS queries.
 The `tcp` suite runs the production bridge with an in-memory adapter, a numeric
-loopback SOCKS5 CONNECT proxy and a test-only bridge clock. It verifies that
-acknowledged downstream progress refreshes the five-minute idle deadline, while
-no ACK or a duplicate ACK without progress does not; a completed transfer still
-expires when genuinely idle. All four proxy/target IPv4/IPv6 combinations are
+loopback SOCKS5 CONNECT proxy and a test-only bridge clock. It checks RFC 7323
+window-scale negotiation and legacy fallback, a reordered upload larger than
+64 KiB retained through SOCKS setup, receive-window accounting/reopening and
+bidirectional data integrity. It also verifies that acknowledged downstream
+progress refreshes the five-minute idle deadline, while no ACK or a duplicate
+ACK without progress does not; a completed transfer still expires when genuinely
+idle. All four proxy/target IPv4/IPv6 combinations are
 covered, without real adapters, route changes, DNS, remote targets, half-close
 scenarios or PCB ownership checks. Run it independently with:
 
