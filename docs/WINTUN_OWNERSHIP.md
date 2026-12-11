@@ -102,8 +102,12 @@ From the application repository root:
 ```
 
 This compiles **only the x64 user-mode API**, with output and its PDB under
-`build/wintun-owned/`. It copies the supplied SYS/INF/CAT byte-for-byte, verifies
-the copies, and does not build/install/uninstall/load a driver or create adapters.
+`build/wintun-owned/`. The API project uses the dynamic MSVC CRT: `/MD` in
+Release and `/MDd` in Debug, overriding the shared WDK defaults for the DLL only.
+The Release DLL requires the matching x64 Visual C++ Redistributable; kernel
+driver CRT/build settings are unchanged. It copies the supplied SYS/INF/CAT
+byte-for-byte, verifies the copies, and does not build/install/uninstall/load a
+driver or create adapters.
 `-Deploy` preserves the previous root DLL in a uniquely named backup before
 copying the new API to the root. Omit `-Deploy` to produce artifacts only.
 Rebuild both applications afterward to copy the new DLL beside their EXEs.

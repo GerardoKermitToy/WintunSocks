@@ -12,6 +12,43 @@ new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
 
+## Wintun dynamic MSVC CRT (2026-12-11)
+
+The external API project now explicitly uses the dynamic MSVC CRT: `/MD`
+(`MultiThreadedDLL`) in Release and `/MDd` (`MultiThreadedDebugDLL`) in Debug.
+MSBuild evaluation confirmed these settings for all nine API C sources in both
+configurations. Only the x64 **Release DLL** was rebuilt for this request; all
+nine sources were recompiled with `/MD`, with zero compiler/linker warnings or
+errors. The Debug application directory also receives this same Release DLL,
+not a DLL requiring the nonredistributable debug CRT.
+
+PE inspection confirms direct imports of `VCRUNTIME140.dll` and the UCRT
+runtime/string/stdio/convert API-set DLLs, with no debug CRT dependency. The DLL
+therefore requires a matching x64 Visual C++ Redistributable. All **14 export
+names and ordinals** match the previous signed DLL. Version **0.14.2.0**, the
+60-second interface wait and ownership-safe driver-update code are unchanged.
+
+The new DLL was SHA-256 signed with the requested certificate and DigiCert RFC3161
+timestamp; Authenticode and SignTool `/pa` verification passed. The existing signed
+SYS/INF/CAT package was not rebuilt or re-signed: its hashes are unchanged and
+its embedded resources match byte-for-byte. Driver `FORCE_INTEGRITY`, catalogue
+membership and SYS/CAT signatures were reverified. The existing local certificate
+chain still fails `/kp`; no trust-store or signing-policy change was made.
+
+The reproducible ownership patch matches all seven modified API files exactly
+from the pinned upstream revision, including the DLL-only CRT override. The
+source-output, build-output, application-root and Release/Debug DLL copies have
+identical SHA-256:
+`F79242ADBC31A019F5925448CDF7021DFA0BC6DE5B474E8AA935FDCE251A214D`.
+Reports and previous-DLL backups:
+`build/wintun-owned/verification-dynamic-crt-j71m11_p/`.
+
+With the newly signed DLL copied beside the existing application/test binaries,
+Release and Debug each passed **10/10 CTest suites** (24.95 s and 25.84 s),
+including `wintun-policy`, PE import/metadata checks and the loopback regressions.
+Application/test executables were not rebuilt for this DLL-only change.
+No driver was installed or loaded, and no live adapter/route test was run.
+
 ## TCP window scaling without a smaller window cap (2026-12-11)
 
 The private lwIP stack now negotiates RFC 7323 Window Scale. Its receive window

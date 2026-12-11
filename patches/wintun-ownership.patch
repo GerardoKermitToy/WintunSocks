@@ -332,10 +332,19 @@ index affbd09..7f1b3ef 100644
 -}
 \ No newline at end of file
 diff --git a/api/api.vcxproj b/api/api.vcxproj
-index d0d0dcb..2dfe7f3 100644
+index d0d0dcb..3473e99 100644
 --- a/api/api.vcxproj
 +++ b/api/api.vcxproj
-@@ -34,9 +34,9 @@
+@@ -22,6 +22,8 @@
+       <PreprocessorDefinitions Condition="'$(Platform)'=='ARM'">MAYBE_WOW64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+       <PreprocessorDefinitions Condition="'$(Platform)'=='ARM64'">%(PreprocessorDefinitions)</PreprocessorDefinitions>
+       <AdditionalOptions>/volatile:iso %(AdditionalOptions)</AdditionalOptions>
++      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreadedDLL</RuntimeLibrary>
++      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebugDLL</RuntimeLibrary>
+       <DisableSpecificWarnings>4100;4201;$(DisableSpecificWarnings)</DisableSpecificWarnings>
+       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+     </ClCompile>
+@@ -34,9 +36,9 @@
        <PreprocessorDefinitions Condition="'$(Platform)'=='ARM'">WANT_ARM64_WOW64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
      </ResourceCompile>
      <Link>
