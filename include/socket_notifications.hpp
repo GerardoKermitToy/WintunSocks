@@ -55,6 +55,8 @@ public:
     bool has_ready() const;
     // Set only by dequeuing the external event's IOCP completion, not a timer.
     bool take_network_change();
+    // Detach a failed optional notification source without affecting sockets.
+    void disable_network_changes() noexcept;
     bool take_profile_change();
     Resolver& resolver();
 };

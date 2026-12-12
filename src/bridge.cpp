@@ -530,7 +530,7 @@ void Bridge::Impl::udp_service(UdpFlow& flow, short control_events, short socket
         if (!flow.connected) {
             const auto relay = flow.control.relay();
             const auto& control_path = flow.control.outbound();
-            const auto relay_path = Outbound::find(relay, control_path.index);
+            const auto relay_path = control_path.for_destination(relay);
             flow.socket.replace(relay_path.socket(SOCK_DGRAM), POLLRDNORM | POLLWRNORM);
             if (connect_socket(flow.socket.get(), relay)) socket_fail("connect(UDP relay)");
             // Drain once even if readiness preceded the initial edge registration.
@@ -658,6 +658,7 @@ Bridge::Bridge(Adapter& adapter, const ProxyConfig& proxy, const Outbound& outbo
     : impl_(std::make_unique<Impl>(adapter, proxy, outbound, stop, network, resolver_api, profiles)) {}
 Bridge::~Bridge() = default;
 bool Bridge::take_network_change() { return impl_->notifications.take_network_change(); }
+void Bridge::disable_network_changes() noexcept { impl_->notifications.disable_network_changes(); }
 bool Bridge::take_profile_change() { return impl_->notifications.take_profile_change(); }
 bool Bridge::set_outbound(const std::optional<Outbound>& outbound) {
     auto& state = *impl_;

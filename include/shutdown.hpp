@@ -38,6 +38,21 @@ public:
     void check() const;
 };
 void check_stop(HANDLE stop);
+// Keep a recoverable setup/housekeeping failure local to that operation.
+// Cancellation and exhausted process memory are not optional API failures.
+template<class Operation>
+bool try_network_setup(std::string_view description, Operation&& operation, HANDLE stop = nullptr) {
+    check_stop(stop);
+    try {
+        std::forward<Operation>(operation)();
+        check_stop(stop);
+        return true;
+    } catch (const ShutdownRequested&) { throw; }
+    catch (const std::bad_alloc&) { throw; }
+    catch (const std::exception& error) { warn(description, error.what()); }
+    check_stop(stop);
+    return false;
+}
 void wait_interruptible(HANDLE stop, DWORD milliseconds);
 // Nonzero only for a time-limited OS/window-close notification. Optional
 // profile housekeeping must not consume the time needed to remove the adapter.

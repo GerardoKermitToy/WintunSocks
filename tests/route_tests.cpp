@@ -1,4 +1,5 @@
 #include "network.hpp"
+#include "shutdown.hpp"
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
@@ -78,13 +79,69 @@ struct FakeRoutes {
     }
     ws::RouteApi api() const { return {create, get, set, remove}; }
 };
+struct FakeLookup {
+    static inline FakeLookup* active = nullptr;
+    DWORD error = ERROR_NOT_FOUND;
+    unsigned calls = 0, failures = 0;
+    FakeLookup() { active = this; }
+    ~FakeLookup() { active = nullptr; }
+    static NETIO_STATUS WINAPI best(NET_LUID*, NET_IFINDEX index, const SOCKADDR_INET*, const SOCKADDR_INET* target,
+            ULONG, MIB_IPFORWARD_ROW2* selected, SOCKADDR_INET* source) {
+        auto& self = *active;
+        if (++self.calls <= self.failures) return self.error;
+        const bool ipv6 = target->si_family == AF_INET6;
+        *selected = route(ipv6, index ? index : 7, 25);
+        if (ipv6) source->Ipv6 = ws::Endpoint::v6(ws::parse_ipv6("2001:db8:1::8")).sockaddr6();
+        else source->Ipv4 = ws::Endpoint{ws::parse_ipv4("192.0.2.8"), 0}.sockaddr();
+        return NO_ERROR;
+    }
+    ws::RouteLookupApi api() const { return {best}; }
+};
+void test_optional_setup(const std::function<void(bool, const char*)>& check) {
+    const std::array addresses{ws::Endpoint{ws::parse_ipv4("203.0.113.7"), 1080},
+        ws::Endpoint::v6(ws::parse_ipv6("2001:db8::7"), 1080)};
+    for (const DWORD error : {ERROR_NOT_FOUND, ERROR_NETWORK_UNREACHABLE, ERROR_HOST_UNREACHABLE,
+            ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_NOT_ENOUGH_MEMORY}) {
+        FakeLookup fake; fake.error = error; fake.failures = 2;
+        check(!ws::Outbound::lookup(addresses, 0, fake.api()) && fake.calls == 2,
+            "missing routes and native lookup errors retain pending startup state and try every proxy candidate");
+    }
+    {
+        FakeLookup fake; fake.error = ERROR_ACCESS_DENIED; fake.failures = 1;
+        const auto path = ws::Outbound::lookup(addresses, 17, fake.api());
+        check(path && path->proxy == addresses[1] && path->index == 17 && path->source.ipv6,
+            "native error on the first proxy candidate does not hide a usable later address");
+    }
+    {
+        ws::Outbound path{addresses[0], {ws::parse_ipv4("192.0.2.8"), 0}, 17, route(false, 17, 25)};
+        auto destination = addresses[0]; destination.address = ws::parse_ipv4("203.0.113.8");
+        const auto redirected = path.for_destination(destination);
+        check(redirected.proxy == destination && redirected.index == path.index && redirected.source == path.source,
+            "same-family proxy/relay reuses its external source/interface without a redundant route lookup");
+    }
+    unsigned continued = 0;
+    check(!ws::try_network_setup("injected optional setup", [] { ws::fail("native operation", ERROR_ACCESS_DENIED); }) &&
+        ws::try_network_setup("next independent setting", [&] { ++continued; }) && continued == 1,
+        "native setup error becomes a warning and does not skip independent operations");
+    bool exhausted = false;
+    try { ws::try_network_setup("allocation failure", [] { throw std::bad_alloc(); }); }
+    catch (const std::bad_alloc&) { exhausted = true; }
+    check(exhausted, "C++ memory exhaustion is not mistaken for an optional Windows API failure");
+    const auto event = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    if (!event) ws::fail("CreateEvent(optional setup test)");
+    bool cancelled = false;
+    try { ws::try_network_setup("cancelled operation", [&] { ++continued; }, event); }
+    catch (const ws::ShutdownRequested&) { cancelled = true; }
+    CloseHandle(event);
+    check(cancelled && continued == 1, "best-effort setup never suppresses a requested shutdown or executes cancelled work");
+}
 struct FakeMetrics {
     struct Interface { MIB_IF_ROW2 link; MIB_IPINTERFACE_ROW ip; };
     static inline FakeMetrics* active = nullptr;
     std::vector<Interface> interfaces;
     std::vector<MIB_IPFORWARD_ROW2> routes;
     unsigned frees = 0, reads = 0;
-    bool fail_ip = false, fail_routes = false;
+    bool fail_ip = false, fail_routes = false, fail_interfaces = false;
     FakeMetrics() { active = this; }
     ~FakeMetrics() { active = nullptr; }
     void add(NET_IFINDEX index, ADDRESS_FAMILY family, ULONG metric, std::wstring_view description = L"Ethernet", ULONG type = IF_TYPE_ETHERNET_CSMACD) {
@@ -108,6 +165,7 @@ struct FakeMetrics {
     }
     static NETIO_STATUS WINAPI get_interfaces(ADDRESS_FAMILY family, MIB_IPINTERFACE_TABLE** result) {
         ++active->reads;
+        if (active->fail_interfaces) return ERROR_ACCESS_DENIED;
         std::vector<MIB_IPINTERFACE_ROW> rows;
         for (const auto& item : active->interfaces)
             if (family == AF_UNSPEC || family == item.ip.Family) rows.push_back(item.ip);
@@ -223,17 +281,27 @@ void test_peer_metrics(const std::function<void(bool, const char*)>& check) {
             "the current interface is excluded by LUID even if its description changed externally");
         fake.fail_routes = true;
         const auto before = fake.frees;
-        bool failed = false;
-        try { (void)ws::active_route_metrics(false, false, own, fake.api()); } catch (const std::exception&) { failed = true; }
-        check(failed && fake.frees == before + 1, "route-table failure frees the interface snapshot without any native writes");
+        auto metrics = ws::active_route_metrics(false, false, own, fake.api());
+        check(metrics.interface_metric == 5000 && fake.frees == before + 1,
+            "route-table failure preserves interface metrics, frees its snapshot and does not stop startup");
         fake.fail_routes = false; fake.fail_ip = true;
-        failed = false;
-        try { (void)ws::active_route_metrics(false, false, own, fake.api()); } catch (const std::exception&) { failed = true; }
-        check(failed && fake.frees == before + 3, "racing IP-interface lookup failure frees both snapshots and leaves native metrics unchanged");
+        metrics = ws::active_route_metrics(false, false, own, fake.api());
+        check(metrics.interface_metric == 5000 && fake.frees == before + 3,
+            "racing IP-interface lookup failure skips that row and frees both snapshots without failing startup");
+        fake.fail_ip = false; fake.fail_interfaces = true;
+        fake.interfaces[0].ip.Metric = 7000;
+        metrics = ws::active_route_metrics(false, false, own, fake.api());
+        check(metrics.interface_metric == 8025 && fake.frees == before + 4,
+            "interface-table failure still considers independently available default-route metrics");
+        fake.fail_routes = true;
+        metrics = ws::active_route_metrics(false, false, own, fake.api());
+        check(metrics.interface_metric == 5000 && metrics.route_metric == 5000,
+            "failure of both metric snapshots falls back to the ordinary metric floor without throwing");
     }
 }
 }
 void test_routes(const std::function<void(bool, const char*)>& check) {
+    test_optional_setup(check);
     test_peer_metrics(check);
     const auto throws = [&](const std::function<void()>& action, const char* message) {
         bool failed = false;

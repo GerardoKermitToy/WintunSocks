@@ -7,6 +7,9 @@
 #include <optional>
 
 namespace ws {
+struct RouteLookupApi {
+    decltype(&GetBestRoute2) best = GetBestRoute2;
+};
 struct Outbound {
     Endpoint proxy;
     Endpoint source;
@@ -14,6 +17,12 @@ struct Outbound {
     MIB_IPFORWARD_ROW2 route{}; // Snapshot before Wintun changes routing.
     static Outbound find(Endpoint proxy, NET_IFINDEX interface_index = 0);
     static Outbound find(std::span<const Endpoint> addresses, NET_IFINDEX interface_index = 0);
+    // Startup may retain an unresolved path and recover on native notifications.
+    static std::optional<Outbound> lookup(std::span<const Endpoint> addresses, NET_IFINDEX interface_index = 0,
+        RouteLookupApi api = {});
+    // Reuse an already selected source/interface for same-family connections;
+    // their real socket operations, not a second route preflight, decide success.
+    Outbound for_destination(Endpoint destination) const;
     Socket socket(int type) const;
 };
 std::vector<Cidr> active_subnets();
@@ -44,6 +53,7 @@ struct RoutePath {
     Endpoint source;
     MIB_IPFORWARD_ROW2 route{};
     static RoutePath find(Endpoint destination);
+    static std::optional<RoutePath> lookup(Endpoint destination, NET_IFINDEX interface_index = 0, RouteLookupApi api = {});
 };
 struct RouteMetrics {
     ULONG interface_metric = 0;
@@ -119,7 +129,8 @@ class Adapter {
     WINTUN_ADAPTER_HANDLE adapter_ = nullptr;
     WINTUN_SESSION_HANDLE session_ = nullptr;
     HANDLE stop_ = nullptr;
-    void configure();
+    bool configured_ = false;
+    bool configure();
 public:
     static constexpr uint8_t ipv4_prefix_length = 32;
     static constexpr uint8_t ipv6_prefix_length = 128;
@@ -137,6 +148,8 @@ public:
     ~Adapter();
     Adapter(const Adapter&) = delete;
     Adapter& operator=(const Adapter&) = delete;
+    // Retry incomplete native IP setup only at startup or a network change.
+    bool ensure_configured();
     HANDLE read_event() const { return WintunGetReadWaitEvent(session_); }
     // The view is valid until release(). Single stack/event-loop thread.
     std::span<const uint8_t> receive();
@@ -154,6 +167,9 @@ public:
 class Routes {
     Adapter& adapter_;
     Outbound outbound_;
+    // Borrowed startup answers remain valid for the Routes lifetime. Until the
+    // first usable path is selected, recovery may try every resolved candidate.
+    std::span<const Endpoint> startup_candidates_;
     bool proxy_preserved_ = false;
     // Destruction order matters: remove defaults/restore metrics BEFORE hosts.
     RouteChanges bypasses_;
@@ -162,7 +178,8 @@ class Routes {
     void prefer_over_existing(ADDRESS_FAMILY family);
     void refresh_priority();
 public:
-    Routes(Adapter& adapter, const Outbound& outbound) : adapter_(adapter), outbound_(outbound) {}
+    Routes(Adapter& adapter, const Outbound& outbound, std::span<const Endpoint> startup_candidates = {})
+        : adapter_(adapter), outbound_(outbound), startup_candidates_(startup_candidates) {}
     ~Routes() = default;
     Routes(const Routes&) = delete;
     Routes& operator=(const Routes&) = delete;

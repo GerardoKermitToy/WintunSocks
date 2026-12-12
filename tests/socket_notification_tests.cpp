@@ -178,6 +178,18 @@ void test_socket_notifications(const std::function<void(bool, const char*)>& che
         external.wait(5000);
         check(external.take_network_change(), "network wait rearms for a later outage/recovery notification");
         again.join(); ResetEvent(network_event.value);
+        external.disable_network_changes();
+        SetEvent(network_event.value); // A broken optional source may stay signaled.
+        external.wait(0);
+        check(!external.take_network_change(), "detaching an optional network wait ignores stale completions and does not rearm its signaled event");
+        ws::SocketNotifications::Registration alive(external, writable_socket());
+        alive.watch(POLLWRNORM);
+        bool writable = false;
+        for (unsigned attempt = 0; attempt < 20 && !writable; ++attempt) {
+            external.wait(100);
+            writable = (alive.take_events() & POLLWRNORM) != 0;
+        }
+        check(writable, "socket IOCP remains usable after a failed optional network source is detached");
     }
     {
         Event timer_input, timer_stop;

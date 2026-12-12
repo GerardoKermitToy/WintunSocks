@@ -1,4 +1,5 @@
 #include "network_changes.hpp"
+#include <algorithm>
 #include <functional>
 #include <thread>
 
@@ -12,13 +13,13 @@ struct FakeChanges {
     void* address_context = nullptr;
     void* route_context = nullptr;
     unsigned registrations = 0, fail_registration = 0;
-    bool native_settings = true;
+    bool native_settings = true, fail_all = false;
     std::vector<uintptr_t> cancellations;
     FakeChanges() { active = this; }
     ~FakeChanges() { active = nullptr; }
     NETIO_STATUS install(ADDRESS_FAMILY family, BOOLEAN initial, HANDLE* handle) {
         native_settings = native_settings && family == AF_UNSPEC && !initial;
-        if (++registrations == fail_registration) return ERROR_NOT_ENOUGH_MEMORY;
+        if (++registrations == fail_registration || fail_all) return ERROR_NOT_ENOUGH_MEMORY;
         *handle = reinterpret_cast<HANDLE>(uintptr_t(registrations));
         return NO_ERROR;
     }
@@ -85,10 +86,26 @@ void test_network_changes(const std::function<void(bool, const char*)>& check) {
     }
     for (unsigned failure = 1; failure <= 3; ++failure) {
         FakeChanges fake; fake.fail_registration = failure;
-        bool threw = false;
-        try { ws::NetworkChanges changes(own, fake.api()); } catch (const std::exception&) { threw = true; }
-        check(threw && fake.cancellations.size() == failure - 1,
-            "partial network subscription failure cancels only successfully registered native handles");
+        {
+            ws::NetworkChanges changes(own, fake.api());
+            check(fake.registrations == 3 && changes.consume(),
+                "failed network subscription does not stop startup or skip the remaining subscriptions and initial refresh");
+            if (failure != 3) fake.route_callback(fake.route_context, nullptr, MibParameterNotification);
+            else fake.address_callback(fake.address_context, nullptr, MibParameterNotification);
+            check(changes.consume(), "a surviving notification source still wakes network recovery after partial subscription failure");
+        }
+        check(fake.cancellations.size() == 2 &&
+            std::find(fake.cancellations.begin(), fake.cancellations.end(), failure) == fake.cancellations.end(),
+            "partial network subscription failure joins only successful registrations on normal teardown");
+    }
+    {
+        FakeChanges fake; fake.fail_all = true;
+        {
+            ws::NetworkChanges changes(own, fake.api());
+            check(fake.registrations == 3 && changes.consume() && !changes.consume(),
+                "failure of all optional subscriptions still allows startup and one initial reconciliation without polling");
+        }
+        check(fake.cancellations.empty(), "failed subscriptions do not leave native handles to cancel");
     }
     {
         ws::NetworkChanges native(own);

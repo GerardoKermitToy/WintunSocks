@@ -69,9 +69,9 @@ Normally on-link defaults have LOWER priority than existing defaults.
 --default-route temporarily raises conflicting default metrics and restores them on exit.
 More-specific routes still win; --bypass-addresses adds old-path /32 and /128 exceptions.
 Without --ipv6 the IPv6 defaults are unchanged. Bypasses need existing routes, not DNS names.
-Adapter hardening (bindings, NetBIOS, DNS registration, LLMNR and mDNS) is best-effort.
-Optional errors are warnings, not startup failures. Only this adapter is changed.
-Other adapters and global services are unchanged.
+Optional discovery, notifications and adapter hardening failures produce warnings, not exit.
+Missing proxy/bypass paths keep the process running; incomplete IP/routes defer readiness.
+Only this adapter is configured; other adapters and global services are unchanged.
 With --ipv6 an on-link ::/0 with the same selected priority is added too.
 Normally clients must bind the Wintun source IP (SkipAsSource=true).
 --no-skip-as-source permits automatic source selection; it does not change priority.
@@ -120,14 +120,21 @@ int run_application(int argc, char** argv) {
     stop.claim_adapter(alias);
     // The startup lookup always precedes Wintun. Preferred-default mode pins
     // this endpoint for the whole run; ordinary mode resolves each new stream.
-    const auto outbound = [&] {
+    std::vector<ws::Endpoint> proxy_addresses;
+    {
         ws::Resolver resolver;
         auto request = resolver.start(options.proxy.host, options.proxy.port, ws::now_ms() + 15000);
-        return ws::Outbound::find(request->wait(stop_event));
-    }();
-    const auto proxy = outbound.proxy;
+        proxy_addresses = request->wait(stop_event);
+    }
+    const auto initial_path = ws::Outbound::lookup(proxy_addresses);
+    const auto proxy = initial_path ? initial_path->proxy : proxy_addresses.front();
+    const ws::Outbound outbound = initial_path.value_or(ws::Outbound{proxy});
+    if (!initial_path) ws::warn("Proxy path", "not available yet; keeping the tunnel alive until a network change");
     std::vector<ws::RoutePath> bypasses;
-    for (const auto& address : options.adapter.bypass_addresses) bypasses.push_back(ws::RoutePath::find(address));
+    for (const auto& address : options.adapter.bypass_addresses) {
+        if (const auto path = ws::RoutePath::lookup(address)) bypasses.push_back(*path);
+        else ws::warn("Bypass path", "not available yet; preferred default setup will wait for a network change");
+    }
     stop.check();
     // Remove this alias's stale records before the profile snapshot and adapter
     // creation, including when an older same-name Wintun still exists.
@@ -139,12 +146,29 @@ int run_application(int argc, char** argv) {
     {
         ws::Adapter adapter(options.proxy, proxy, options.adapter, stop_event);
         stop.check();
-        ws::Routes routes(adapter, outbound);
-        if (adapter.default_route) routes.preserve_proxy_route();
-        for (const auto& path : bypasses) routes.preserve_route(path);
-        routes.add_default();
-        if (options.adapter.ipv6) routes.add_default(AF_INET6);
-        for (auto route : options.routes) routes.add(route);
+        ws::Routes routes(adapter, outbound, initial_path ? std::span<const ws::Endpoint>{} : proxy_addresses);
+        bool preferred_paths_ready = !adapter.default_route;
+        if (adapter.default_route && initial_path && bypasses.size() == options.adapter.bypass_addresses.size())
+            preferred_paths_ready = ws::try_network_setup("Preferred default bypasses", [&] {
+                routes.preserve_proxy_route();
+                for (const auto& path : bypasses) routes.preserve_route(path);
+            }, stop_event);
+        const auto install_routes = [&](bool paths_ready) {
+            bool ready = paths_ready && adapter.ensure_configured();
+            if (ready) {
+                ready = ws::try_network_setup("Wintun IPv4 default route", [&] { routes.add_default(); }, stop_event);
+                if (options.adapter.ipv6) {
+                    const bool ready6 = ws::try_network_setup("Wintun IPv6 default route", [&] { routes.add_default(AF_INET6); }, stop_event);
+                    ready = ready6 && ready;
+                }
+            }
+            for (auto route : options.routes) {
+                const bool added = ws::try_network_setup("Wintun explicit route", [&] { routes.add(route); }, stop_event);
+                ready = added && ready;
+            }
+            return ready;
+        };
+        bool routes_ready = install_routes(preferred_paths_ready);
         // Windows routes may change during setup. Native notifications reconcile
         // the current path; a stale snapshot must never reject a ready adapter.
         ws::log("Adapter: " + adapter.name + "  IPv4=" + ws::Endpoint{adapter.address, 0}.ip() + "/" +
@@ -163,8 +187,16 @@ int run_application(int argc, char** argv) {
         stop.check();
         ws::NetworkChanges network_changes(adapter.luid);
         ws::Bridge bridge(adapter, options.proxy, outbound, stop_event, network_changes.event(), {}, adapter.profiles_event());
-        stop.publish_completed();
-        ws::log("Completed event: " + ws::utf8(ws::completed_event_name(adapter.name)) + " (signaled)");
+        if (!initial_path) bridge.set_outbound(std::nullopt);
+        bool completed = false;
+        const auto publish_ready = [&] {
+            if (!completed && adapter.ensure_configured() && routes_ready) {
+                completed = ws::try_network_setup("Completed event", [&] { stop.publish_completed(); }, stop_event);
+                if (completed) ws::log("Completed event: " + ws::utf8(ws::completed_event_name(adapter.name)) + " (signaled)");
+            }
+        };
+        publish_ready();
+        if (!completed) ws::warn("Tunnel setup", "incomplete; process remains running and readiness is not signaled");
         std::atomic<bool> tests_done = false;
         std::jthread tester;
         if (options.self_test) tester = std::jthread([&] {
@@ -172,19 +204,33 @@ int run_application(int argc, char** argv) {
             tests_done.store(true); bridge.wake();
         });
         const auto end = options.seconds ? ws::now_ms() + uint64_t(options.seconds) * 1000 : 0;
+        bool initial_refresh = !network_changes.event();
         try {
             while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0 && !tests_done.load()) {
-                if (bridge.take_network_change() && network_changes.consume()) {
+                bool changed = std::exchange(initial_refresh, false);
+                if (bridge.take_network_change()) {
+                    bool pending = false;
+                    if (!ws::try_network_setup("Network change notification", [&] { pending = network_changes.consume(); }, stop_event))
+                        bridge.disable_network_changes();
+                    changed = pending || changed;
+                }
+                if (changed) {
                     try {
+                        (void)adapter.ensure_configured();
                         const auto path = routes.refresh(options.adapter.bypass_addresses);
+                        if (path || !adapter.default_route) routes_ready = install_routes(true);
+                        publish_ready();
                         if (bridge.set_outbound(path)) {
                             if (path) ws::log("Network recovered: SOCKS5 " + path->proxy.str() + " via ifIndex=" +
                                 std::to_string(path->index) + " source=" + path->source.ip());
                             else ws::log("Network unavailable: waiting for Windows network notifications");
                         }
-                    } catch (const std::exception& e) {
-                        bridge.set_outbound(std::nullopt);
-                        ws::log(std::string("Network recovery pending: ") + e.what());
+                    } catch (const ws::ShutdownRequested&) { throw; }
+                    catch (const std::bad_alloc&) { throw; }
+                    catch (const std::exception& e) {
+                        // An auxiliary snapshot failure is not evidence that a
+                        // working bound socket path disappeared. Keep its flows.
+                        ws::warn("Network recovery deferred; retaining the current path", e.what());
                     }
                 }
                 bridge.step();

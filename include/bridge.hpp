@@ -20,6 +20,7 @@ public:
     Bridge& operator=(const Bridge&) = delete;
     void step();
     bool take_network_change();
+    void disable_network_changes() noexcept;
     bool take_profile_change();
     // Close old flows only when the usable path changes; nullopt suspends new
     // SOCKS connections until an external notification supplies a valid path.

@@ -21,7 +21,7 @@ void SocksStream::connect_next() {
         try {
             // Stay on the pre-Wintun interface, even if an explicit tunnel route
             // covers a newly resolved address. Never recursively connect via TUN.
-            auto path = config_.resolve_each_connection ? Outbound::find(endpoint, outbound_.index) : outbound_;
+            auto path = config_.resolve_each_connection ? outbound_.for_destination(endpoint) : outbound_;
             socket_.replace(path.socket(SOCK_STREAM));
             outbound_ = path;
             if (!connect_socket(socket_.get(), outbound_.proxy)) { start_greeting(); return; }
@@ -80,7 +80,9 @@ void SocksStream::advance(short events) {
         }
         if (state_ == State::ResolvingRelay) {
             if (const auto addresses = resolution_->poll_all()) {
-                relay_ = Outbound::find(*addresses, outbound_.index).proxy;
+                const auto same_family = std::find_if(addresses->begin(), addresses->end(),
+                    [&](const Endpoint& address) { return address.ipv6 == outbound_.source.ipv6; });
+                relay_ = same_family != addresses->end() ? *same_family : Outbound::find(*addresses, outbound_.index).proxy;
                 resolution_.reset(); state_ = State::Ready;
             }
             return;

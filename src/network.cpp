@@ -6,32 +6,45 @@
 #include <cstring>
 
 namespace ws {
-static std::optional<RoutePath> find_route(Endpoint endpoint, NET_IFINDEX interface_index = 0) {
+std::optional<RoutePath> RoutePath::lookup(Endpoint endpoint, NET_IFINDEX interface_index, RouteLookupApi api) {
     SOCKADDR_INET destination{};
     if (endpoint.ipv6) destination.Ipv6 = endpoint.sockaddr6();
     else destination.Ipv4 = endpoint.sockaddr();
     SOCKADDR_INET source{};
     MIB_IPFORWARD_ROW2 route{};
-    const auto error = GetBestRoute2(nullptr, interface_index, nullptr, &destination, 0, &route, &source);
-    if (error == ERROR_NOT_FOUND || error == ERROR_NETWORK_UNREACHABLE || error == ERROR_HOST_UNREACHABLE) return std::nullopt;
-    if (error) fail("GetBestRoute2", error);
+    const auto error = api.best(nullptr, interface_index, nullptr, &destination, 0, &route, &source);
+    if (error) {
+        if (error != ERROR_NOT_FOUND && error != ERROR_NETWORK_UNREACHABLE && error != ERROR_HOST_UNREACHABLE)
+            warn("GetBestRoute2", error);
+        return std::nullopt;
+    }
     const auto local = endpoint_from_sockaddr(reinterpret_cast<const sockaddr*>(&source), sizeof(source), 0);
     return RoutePath{endpoint, local, route};
 }
 RoutePath RoutePath::find(Endpoint destination) {
-    const auto path = find_route(destination);
+    const auto path = lookup(destination);
     if (!path) throw std::runtime_error("No existing route to " + destination.ip());
     return *path;
 }
 Outbound Outbound::find(Endpoint proxy, NET_IFINDEX interface_index) {
     return find(std::span(&proxy, 1), interface_index);
 }
-Outbound Outbound::find(std::span<const Endpoint> addresses, NET_IFINDEX interface_index) {
+std::optional<Outbound> Outbound::lookup(std::span<const Endpoint> addresses, NET_IFINDEX interface_index, RouteLookupApi api) {
     for (const auto& proxy : addresses) {
-        if (const auto path = find_route(proxy, interface_index))
-            return {proxy, path->source, path->route.InterfaceIndex, path->route};
+        if (const auto path = RoutePath::lookup(proxy, interface_index, api))
+            return Outbound{proxy, path->source, path->route.InterfaceIndex, path->route};
     }
+    return std::nullopt;
+}
+Outbound Outbound::find(std::span<const Endpoint> addresses, NET_IFINDEX interface_index) {
+    if (const auto path = lookup(addresses, interface_index)) return *path;
     throw std::runtime_error("No existing route to the resolved proxy/relay addresses");
+}
+Outbound Outbound::for_destination(Endpoint destination) const {
+    if (destination.ipv6 != source.ipv6) return find(destination, index);
+    auto result = *this;
+    result.proxy = destination;
+    return result;
 }
 Socket Outbound::socket(int type) const {
     Socket result(::socket(proxy.ipv6 ? AF_INET6 : AF_INET, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP));
@@ -53,7 +66,7 @@ std::vector<Cidr> active_subnets() {
         DWORD e = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, first, &size);
         if (e == ERROR_BUFFER_OVERFLOW) continue;
         if (e == ERROR_NO_DATA) return {};
-        if (e) fail("GetAdaptersAddresses", e);
+        if (e) { warn("GetAdaptersAddresses(address selection)", e); return {}; }
         std::vector<Cidr> result;
         for (auto* adapter = first; adapter; adapter = adapter->Next) {
             if (adapter->OperStatus != IfOperStatusUp) continue;
@@ -81,7 +94,7 @@ Cidr choose_private_subnet(std::span<const Cidr> occupied, uint32_t seed) {
 std::vector<Cidr6> active_subnets6() {
     MIB_UNICASTIPADDRESS_TABLE* raw = nullptr;
     const auto error = GetUnicastIpAddressTable(AF_INET6, &raw);
-    if (error) fail("GetUnicastIpAddressTable(IPv6)", error);
+    if (error) { warn("GetUnicastIpAddressTable(address selection)", error); return {}; }
     std::unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&FreeMibTable)> table(raw, FreeMibTable);
     std::vector<Cidr6> result;
     for (ULONG i = 0; i < raw->NumEntries; ++i) {
@@ -116,16 +129,9 @@ static void CALLBACK wintun_log(WINTUN_LOGGER_LEVEL level, DWORD64, LPCWSTR mess
 WintunLogger::WintunLogger() { WintunSetLogger(logging_enabled() ? wintun_log : nullptr); }
 WintunLogger::~WintunLogger() { WintunSetLogger(nullptr); }
 static void configure_adapter_extras(const NET_LUID& luid, bool ipv6, HANDLE stop) {
-    const auto apply = [&](const char* setting, auto&& operation) {
-        check_stop(stop);
-        try { operation(); }
-        catch (const ShutdownRequested&) { throw; }
-        catch (const std::exception& error) { log(std::string("[WARN] ") + setting + ": " + error.what()); }
-        check_stop(stop);
-    };
-    apply("Wintun NetBIOS configuration", [&] { disable_netbios(luid, stop); });
-    apply("Wintun binding configuration", [&] { configure_ip_bindings(luid, ipv6, stop); });
-    apply("Wintun name-service configuration", [&] { disable_adapter_name_services(luid); });
+    try_network_setup("Wintun NetBIOS configuration", [&] { disable_netbios(luid, stop); }, stop);
+    try_network_setup("Wintun binding configuration", [&] { configure_ip_bindings(luid, ipv6, stop); }, stop);
+    try_network_setup("Wintun name-service configuration", [&] { disable_adapter_name_services(luid); }, stop);
 }
 Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const AdapterOptions& options, HANDLE stop)
     : stop_(stop), ipv6(options.ipv6), skip_as_source(options.skip_as_source && !options.default_route),
@@ -137,19 +143,27 @@ Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const Adapte
     interface_metric = metrics.interface_metric;
     default_route_metric = metrics.route_metric;
     auto occupied = active_subnets();
-    if (!resolved_proxy.ipv6) occupied.push_back({ntohl(resolved_proxy.address), 32});
+    std::vector<Cidr> reserved;
+    if (!resolved_proxy.ipv6 && resolved_proxy.address) reserved.push_back({ntohl(resolved_proxy.address), 32});
     for (const auto& endpoint : options.bypass_addresses)
-        if (!endpoint.ipv6) occupied.push_back({ntohl(endpoint.address), 32});
-    const auto address_pool = choose_private_subnet(occupied, random_u32());
+        if (!endpoint.ipv6) reserved.push_back({ntohl(endpoint.address), 32});
+    occupied.insert(occupied.end(), reserved.begin(), reserved.end());
+    Cidr address_pool{};
+    if (!try_network_setup("IPv4 subnet conflict check", [&] { address_pool = choose_private_subnet(occupied, random_u32()); }, stop_))
+        address_pool = choose_private_subnet(reserved, random_u32());
     address = htonl(address_pool.network | (1 + random_u32() % 254));
     if (ipv6) {
         Ipv6Address seed{};
         for (size_t i = 0; i < seed.size(); i += 4) { const auto n = random_u32(); memcpy(seed.data() + i, &n, 4); }
         auto occupied6 = active_subnets6();
-        if (resolved_proxy.ipv6) occupied6.push_back({resolved_proxy.address6, 128});
+        std::vector<Cidr6> reserved6;
+        if (resolved_proxy.ipv6) reserved6.push_back({resolved_proxy.address6, 128});
         for (const auto& endpoint : options.bypass_addresses)
-            if (endpoint.ipv6) occupied6.push_back({endpoint.address6, 128});
-        const auto address_pool6 = choose_private_subnet6(occupied6, seed);
+            if (endpoint.ipv6) reserved6.push_back({endpoint.address6, 128});
+        occupied6.insert(occupied6.end(), reserved6.begin(), reserved6.end());
+        Cidr6 address_pool6{};
+        if (!try_network_setup("IPv6 subnet conflict check", [&] { address_pool6 = choose_private_subnet6(occupied6, seed); }, stop_))
+            address_pool6 = choose_private_subnet6(reserved6, seed);
         address6 = address_pool6.network;
         for (size_t i = 8; i < address6.size(); i += 4) { const auto n = random_u32(); memcpy(address6.data() + i, &n, 4); }
         address6.back() |= 1; // never the subnet-router anycast address
@@ -158,16 +172,14 @@ Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const Adapte
         check_stop(stop_);
         adapter_ = create_adapter(widen(name).c_str());
         WintunGetAdapterLUID(adapter_, &luid);
-        DWORD e = ConvertInterfaceLuidToIndex(&luid, &index);
-        if (e) fail("ConvertInterfaceLuidToIndex", e);
-        configure();
+        configured_ = configure();
         session_ = WintunStartSession(adapter_, 0x400000);
         if (!session_) fail("WintunStartSession");
         check_stop(stop_);
         profiles_.capture(luid, true);
         configure_adapter_extras(luid, ipv6, stop_);
         // Applying bindings can restart the adapter and reset its IP settings.
-        configure();
+        configured_ = configure();
         check_stop(stop_);
         profiles_.capture(luid, true);
     } catch (...) {
@@ -178,54 +190,76 @@ Adapter::Adapter(const ProxyConfig& proxy, Endpoint resolved_proxy, const Adapte
         throw;
     }
 }
-void Adapter::configure() {
+bool Adapter::configure() {
     check_stop(stop_);
+    bool ready = true;
+    if (!index) ready = try_network_setup("Wintun interface index", [&] {
+        const auto error = ConvertInterfaceLuidToIndex(&luid, &index);
+        if (error) {
+            MIB_IF_ROW2 link{}; link.InterfaceLuid = luid;
+            if (GetIfEntry2(&link) == NO_ERROR) index = link.InterfaceIndex;
+            if (!index) fail("ConvertInterfaceLuidToIndex", error);
+        }
+    }, stop_);
     for (ADDRESS_FAMILY family : {static_cast<ADDRESS_FAMILY>(AF_INET), static_cast<ADDRESS_FAMILY>(AF_INET6)}) {
-        MIB_IPINTERFACE_ROW iface;
-        InitializeIpInterfaceEntry(&iface); iface.Family = family; iface.InterfaceLuid = luid;
-        DWORD e = GetIpInterfaceEntry(&iface);
-        if (family == AF_INET6 && !ipv6 && (e == ERROR_NOT_FOUND || e == ERROR_NOT_SUPPORTED)) continue;
-        if (e) fail("GetIpInterfaceEntry", e);
-        // GetIpInterfaceEntry can return SitePrefixLength=255 for a new
-        // interface. That sentinel is not legal input to SetIpInterfaceEntry.
-        iface.SitePrefixLength = 0;
-        iface.UseAutomaticMetric = FALSE; iface.Metric = interface_metric;
-        iface.NlMtu = adapter_mtu; iface.DadTransmits = 0;
-        iface.ForwardingEnabled = FALSE;
-        iface.WeakHostSend = FALSE; iface.WeakHostReceive = FALSE;
-        iface.AdvertisingEnabled = FALSE;
-        iface.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
-        iface.DisableDefaultRoutes = family == AF_INET6 && !ipv6;
-        e = SetIpInterfaceEntry(&iface);
-        if (e) fail(family == AF_INET ? "SetIpInterfaceEntry(IPv4)" : "SetIpInterfaceEntry(IPv6)", e);
+        const bool configured = try_network_setup("Wintun IP interface configuration", [&] {
+            MIB_IPINTERFACE_ROW iface;
+            InitializeIpInterfaceEntry(&iface); iface.Family = family; iface.InterfaceLuid = luid;
+            DWORD e = GetIpInterfaceEntry(&iface);
+            if (family == AF_INET6 && !ipv6 && (e == ERROR_NOT_FOUND || e == ERROR_NOT_SUPPORTED)) return;
+            if (e) fail("GetIpInterfaceEntry", e);
+            // GetIpInterfaceEntry can return SitePrefixLength=255 for a new
+            // interface. That sentinel is not legal input to SetIpInterfaceEntry.
+            iface.SitePrefixLength = 0;
+            iface.UseAutomaticMetric = FALSE; iface.Metric = interface_metric;
+            iface.NlMtu = adapter_mtu; iface.DadTransmits = 0;
+            iface.ForwardingEnabled = FALSE;
+            iface.WeakHostSend = FALSE; iface.WeakHostReceive = FALSE;
+            iface.AdvertisingEnabled = FALSE;
+            iface.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+            iface.DisableDefaultRoutes = family == AF_INET6 && !ipv6;
+            e = SetIpInterfaceEntry(&iface);
+            if (e) fail(family == AF_INET ? "SetIpInterfaceEntry(IPv4)" : "SetIpInterfaceEntry(IPv6)", e);
+        }, stop_);
+        if (family == AF_INET || ipv6) ready = configured && ready;
     }
-    MIB_UNICASTIPADDRESS_ROW ip;
-    InitializeUnicastIpAddressEntry(&ip);
-    ip.InterfaceLuid = luid;
-    ip.Address.Ipv4 = Endpoint{address, 0}.sockaddr();
-    // A host prefix must not install a connected /24 over an existing VPN route.
-    ip.OnLinkPrefixLength = ipv4_prefix_length;
-    ip.PrefixOrigin = IpPrefixOriginManual; ip.SuffixOrigin = IpSuffixOriginManual;
-    ip.ValidLifetime = ip.PreferredLifetime = 0xffffffffu;
-    // Default mode requires an explicit source bind. The opt-in flags allow
-    // Windows to select this address automatically without enabling DNS registration.
-    ip.SkipAsSource = skip_as_source;
-    ip.DadState = IpDadStatePreferred;
-    DWORD e = CreateUnicastIpAddressEntry(&ip);
-    if (e == ERROR_OBJECT_ALREADY_EXISTS) e = SetUnicastIpAddressEntry(&ip);
-    if (e) fail("Configure Wintun unicast address", e);
-    if (ipv6) {
+    const bool address4 = try_network_setup("Wintun IPv4 address configuration", [&] {
+        MIB_UNICASTIPADDRESS_ROW ip;
         InitializeUnicastIpAddressEntry(&ip);
         ip.InterfaceLuid = luid;
-        ip.Address.Ipv6 = Endpoint::v6(address6).sockaddr6();
-        ip.OnLinkPrefixLength = ipv6_prefix_length;
+        ip.Address.Ipv4 = Endpoint{address, 0}.sockaddr();
+        // A host prefix must not install a connected /24 over an existing VPN route.
+        ip.OnLinkPrefixLength = ipv4_prefix_length;
         ip.PrefixOrigin = IpPrefixOriginManual; ip.SuffixOrigin = IpSuffixOriginManual;
         ip.ValidLifetime = ip.PreferredLifetime = 0xffffffffu;
-        ip.SkipAsSource = skip_as_source; ip.DadState = IpDadStatePreferred;
-        e = CreateUnicastIpAddressEntry(&ip);
+        ip.SkipAsSource = skip_as_source;
+        ip.DadState = IpDadStatePreferred;
+        DWORD e = CreateUnicastIpAddressEntry(&ip);
         if (e == ERROR_OBJECT_ALREADY_EXISTS) e = SetUnicastIpAddressEntry(&ip);
-        if (e) fail("Configure Wintun IPv6 unicast address", e);
+        if (e) fail("Configure Wintun unicast address", e);
+    }, stop_);
+    ready = address4 && ready;
+    if (ipv6) {
+        const bool address6_ready = try_network_setup("Wintun IPv6 address configuration", [&] {
+            MIB_UNICASTIPADDRESS_ROW ip;
+            InitializeUnicastIpAddressEntry(&ip);
+            ip.InterfaceLuid = luid;
+            ip.Address.Ipv6 = Endpoint::v6(address6).sockaddr6();
+            ip.OnLinkPrefixLength = ipv6_prefix_length;
+            ip.PrefixOrigin = IpPrefixOriginManual; ip.SuffixOrigin = IpSuffixOriginManual;
+            ip.ValidLifetime = ip.PreferredLifetime = 0xffffffffu;
+            ip.SkipAsSource = skip_as_source; ip.DadState = IpDadStatePreferred;
+            DWORD e = CreateUnicastIpAddressEntry(&ip);
+            if (e == ERROR_OBJECT_ALREADY_EXISTS) e = SetUnicastIpAddressEntry(&ip);
+            if (e) fail("Configure Wintun IPv6 unicast address", e);
+        }, stop_);
+        ready = address6_ready && ready;
     }
+    return ready;
+}
+bool Adapter::ensure_configured() {
+    if (!configured_) configured_ = configure();
+    return configured_;
 }
 Adapter::~Adapter() {
     if (!shutdown_cleanup_deadline()) profiles_.capture(luid, true);

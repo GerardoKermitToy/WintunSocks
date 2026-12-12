@@ -19,6 +19,9 @@ std::string error_text(DWORD code);
 void set_logging_enabled(bool enabled) noexcept;
 bool logging_enabled() noexcept;
 void log(std::string_view message);
+// A failed optional operation (or its diagnostic) must not abort the tunnel.
+void warn(std::string_view operation, std::string_view message) noexcept;
+void warn(std::string_view operation, DWORD code) noexcept;
 std::string utf8(std::wstring_view text);
 uint32_t random_u32();
 uint64_t now_ms();

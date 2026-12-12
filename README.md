@@ -55,10 +55,14 @@ tries again. Manual deletion is unnecessary. Before creating the adapter, it
 also removes stale Windows network profiles for that adapter; active and
 unrelated network profiles are preserved.
 
-Windows route changes during setup do not cancel startup. Adapter hardening
-(NetBIOS, protocol bindings and DNS/name-service settings) is best-effort: a
-failure produces a warning in the console build instead of discarding the
-adapter. Required IP, Wintun session and route operations must still succeed.
+Route lookup, metric/subnet discovery, network-notification subscriptions and
+adapter hardening are best-effort: failures produce warnings in the console
+build instead of discarding the adapter. Missing proxy/bypass paths leave the
+process running until a Windows network change permits recovery. Failed IP or
+route setup is also retained for an event-driven retry; readiness is not signaled
+until required setup succeeds. No polling or direct-target fallback is used.
+Wintun session/bridge resource failures can still prevent operation, and creating
+an adapter cannot guarantee that the SOCKS server is reachable.
 
 ## Configuration files and profiles
 

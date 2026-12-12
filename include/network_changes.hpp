@@ -12,6 +12,7 @@ struct NetworkChangeApi {
 };
 // Callbacks only signal an event. Route selection, socket retirement and all
 // lwIP work stay on the owning event-loop thread. There is no retry/poll timer.
+// Subscription failures are warnings; independent successful sources stay live.
 class NetworkChanges {
     NetworkChangeApi api_;
     NET_LUID excluded_;

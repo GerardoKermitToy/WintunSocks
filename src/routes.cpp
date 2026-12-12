@@ -1,4 +1,5 @@
 #include "network.hpp"
+#include "shutdown.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -64,9 +65,9 @@ RouteMetrics active_route_metrics(bool ipv6, bool preferred, NET_LUID excluded, 
     const auto family = static_cast<ADDRESS_FAMILY>(ipv6 ? AF_UNSPEC : AF_INET);
     MIB_IPINTERFACE_TABLE* raw_interfaces = nullptr;
     auto error = api.interfaces(family, &raw_interfaces);
-    if (error) fail("GetIpInterfaceTable(metrics)", error);
+    if (error) warn("GetIpInterfaceTable(metrics)", error);
     std::unique_ptr<MIB_IPINTERFACE_TABLE, decltype(api.free)> interfaces(raw_interfaces, api.free);
-    for (ULONG i = 0; i < raw_interfaces->NumEntries; ++i) {
+    if (!error) for (ULONG i = 0; i < raw_interfaces->NumEntries; ++i) {
         const auto& row = raw_interfaces->Table[i];
         if (row.InterfaceLuid.Value == excluded.Value) continue;
         MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
@@ -75,9 +76,9 @@ RouteMetrics active_route_metrics(bool ipv6, bool preferred, NET_LUID excluded, 
     }
     MIB_IPFORWARD_TABLE2* raw_routes = nullptr;
     error = api.routes(family, &raw_routes);
-    if (error) fail("GetIpForwardTable2(metrics)", error);
+    if (error) warn("GetIpForwardTable2(metrics)", error);
     std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(api.free)> routes(raw_routes, api.free);
-    for (ULONG i = 0; i < raw_routes->NumEntries; ++i) {
+    if (!error) for (ULONG i = 0; i < raw_routes->NumEntries; ++i) {
         const auto& row = raw_routes->Table[i];
         if (row.DestinationPrefix.PrefixLength || row.InterfaceLuid.Value == excluded.Value) continue;
         MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
@@ -86,7 +87,7 @@ RouteMetrics active_route_metrics(bool ipv6, bool preferred, NET_LUID excluded, 
         ip.Family = row.DestinationPrefix.Prefix.si_family; ip.InterfaceLuid = row.InterfaceLuid;
         error = api.ip(&ip);
         if (error == ERROR_NOT_FOUND || error == ERROR_FILE_NOT_FOUND || error == ERROR_INVALID_PARAMETER) continue;
-        if (error) fail("GetIpInterfaceEntry(metrics)", error);
+        if (error) { warn("GetIpInterfaceEntry(metrics)", error); continue; }
         if (!low_priority_peer(link, ip)) max_default = std::max(max_default, uint64_t(row.Metric) + ip.Metric);
     }
     return choose_route_metrics(max_interface, max_default, false);
@@ -279,14 +280,22 @@ std::optional<RoutePath> find_external_route(Endpoint destination, NET_LUID excl
     if (error) fail("GetIpForwardTable2(network change)", error);
     std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> table(raw, FreeMibTable);
     std::vector<ExternalRoute> candidates;
+    DWORD lookup_error = NO_ERROR;
+    const auto unexpected_error = [&](DWORD status) {
+        if (status && status != ERROR_NOT_FOUND && status != ERROR_FILE_NOT_FOUND &&
+            status != ERROR_NETWORK_UNREACHABLE && status != ERROR_HOST_UNREACHABLE) lookup_error = status;
+    };
     for (ULONG i = 0; i < raw->NumEntries; ++i) {
         const auto& row = raw->Table[i];
         if (row.InterfaceLuid.Value == excluded.Value || !matches(destination, row) || bypasses.owns(row)) continue;
         MIB_IF_ROW2 link{}; link.InterfaceLuid = row.InterfaceLuid;
-        if (GetIfEntry2(&link) != NO_ERROR || link.OperStatus != IfOperStatusUp) continue;
+        const auto link_error = GetIfEntry2(&link);
+        if (link_error) { unexpected_error(link_error); continue; }
+        if (link.OperStatus != IfOperStatusUp) continue;
         MIB_IPINTERFACE_ROW ip; InitializeIpInterfaceEntry(&ip);
         ip.Family = family; ip.InterfaceLuid = row.InterfaceLuid;
-        if (GetIpInterfaceEntry(&ip) != NO_ERROR) continue;
+        const auto ip_error = GetIpInterfaceEntry(&ip);
+        if (ip_error) { unexpected_error(ip_error); continue; }
         SOCKADDR_INET target{}, source{};
         if (destination.ipv6) target.Ipv6 = destination.sockaddr6();
         else target.Ipv4 = destination.sockaddr();
@@ -294,10 +303,12 @@ std::optional<RoutePath> find_external_route(Endpoint destination, NET_LUID excl
         const auto result = GetBestRoute2(nullptr, row.InterfaceIndex, nullptr, &target, 0, &selected, &source);
         // Interface/address teardown can race this read-only snapshot. Try the
         // remaining candidates rather than abandoning a usable replacement.
-        if (result) continue;
+        if (result) { unexpected_error(result); continue; }
         candidates.push_back({row, endpoint_from_sockaddr(reinterpret_cast<const sockaddr*>(&source), sizeof(source), 0), ip.Metric});
     }
-    return select_external_route(destination, candidates, excluded, metrics, bypasses, preferred);
+    const auto selected = select_external_route(destination, candidates, excluded, metrics, bypasses, preferred);
+    if (!selected && lookup_error) fail("External route snapshot incomplete", lookup_error);
+    return selected;
 }
 bool same_outbound_path(const Outbound& left, const Outbound& right) noexcept {
     return left.proxy == right.proxy && left.source == right.source && left.index == right.index &&
@@ -321,7 +332,7 @@ void Routes::preserve_proxy_route() {
 void Routes::prefer_over_existing(ADDRESS_FAMILY family) {
     MIB_IPFORWARD_TABLE2* raw = nullptr;
     const auto error = GetIpForwardTable2(family, &raw);
-    if (error) fail("GetIpForwardTable2(default override)", error);
+    if (error) { warn("GetIpForwardTable2(default override)", error); return; }
     std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> table(raw, FreeMibTable);
     for (ULONG i = 0; i < raw->NumEntries; ++i) {
         const auto& row = raw->Table[i];
@@ -332,10 +343,11 @@ void Routes::prefer_over_existing(ADDRESS_FAMILY family) {
         ip.Family = family; ip.InterfaceLuid = row.InterfaceLuid;
         const auto metric_error = GetIpInterfaceEntry(&ip);
         if (metric_error == ERROR_NOT_FOUND || metric_error == ERROR_FILE_NOT_FOUND || metric_error == ERROR_INVALID_PARAMETER) continue;
-        if (metric_error) fail("GetIpInterfaceEntry(default override)", metric_error);
+        if (metric_error) { warn("GetIpInterfaceEntry(default override)", metric_error); continue; }
         const auto metric = preferred_route_metric(row.Metric, ip.Metric);
         if (metric == row.Metric) continue;
-        if (!overrides_.set_metric(row, metric)) continue;
+        bool changed = false;
+        if (!try_network_setup("Default route priority", [&] { changed = overrides_.set_metric(row, metric); }) || !changed) continue;
         log("Temporary default override: ifIndex=" + std::to_string(row.InterfaceIndex) +
             (family == AF_INET6 ? " IPv6" : " IPv4") + " route_metric=" + std::to_string(row.Metric) + " -> " + std::to_string(metric));
     }
@@ -367,24 +379,32 @@ void Routes::refresh_priority() {
     }
 }
 std::optional<Outbound> Routes::refresh(std::span<const Endpoint> bypass_addresses) {
-    const auto selected = find_external_route(outbound_.proxy, adapter_.luid, overrides_, bypasses_, &outbound_);
+    std::optional<RoutePath> selected;
+    if (startup_candidates_.empty()) selected = find_external_route(outbound_.proxy, adapter_.luid, overrides_, bypasses_, &outbound_);
+    else for (const auto& candidate : startup_candidates_) {
+        try_network_setup("Pending proxy path", [&] { selected = find_external_route(candidate, adapter_.luid, overrides_, bypasses_); });
+        if (selected) break;
+    }
     std::vector<RoutePath> paths;
     if (selected && adapter_.default_route) {
         paths.reserve(1 + bypass_addresses.size());
         paths.push_back(*selected);
         for (const auto& address : bypass_addresses) {
             const auto path = find_external_route(address, adapter_.luid, overrides_, bypasses_);
-            if (!path) { refresh_priority(); return std::nullopt; }
+            if (!path) return std::nullopt;
             paths.push_back(*path);
         }
         std::vector<MIB_IPFORWARD_ROW2> desired;
         desired.reserve(paths.size());
         for (const auto& path : paths) desired.push_back(bypass_route(path));
         bypasses_.replace_created(desired);
+        proxy_preserved_ = true;
     }
-    refresh_priority();
+    if (!adapter_.default_route || proxy_preserved_)
+        try_network_setup("Network route priority", [&] { refresh_priority(); });
     if (!selected) return std::nullopt;
     outbound_ = {selected->destination, selected->source, selected->route.InterfaceIndex, selected->route};
+    startup_candidates_ = {};
     return outbound_;
 }
 void Routes::add(Cidr destination) {

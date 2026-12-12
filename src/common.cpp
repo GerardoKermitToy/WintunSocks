@@ -28,6 +28,14 @@ void log(std::string_view message) {
     std::lock_guard lock(mutex);
     std::cout << message << std::endl;
 }
+void warn(std::string_view operation, std::string_view message) noexcept {
+    if (!logging_enabled()) return;
+    try { log("[WARN] " + std::string(operation) + ": " + std::string(message)); } catch (...) {}
+}
+void warn(std::string_view operation, DWORD code) noexcept {
+    if (!logging_enabled()) return;
+    try { warn(operation, error_text(code)); } catch (...) {}
+}
 std::string utf8(std::wstring_view text) {
     if (text.empty()) return {};
     const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);

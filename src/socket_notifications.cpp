@@ -1,5 +1,6 @@
 #include "socket_notifications.hpp"
 #include "storage.hpp"
+#include "shutdown.hpp"
 #include <algorithm>
 #include <atomic>
 #include <list>
@@ -95,14 +96,14 @@ struct SocketNotifications::Impl {
         : resolver(resolver_api), input(port.value, input, callback_error), stop(port.value, stop, callback_error),
           dns(port.value, resolver.event(), callback_error, dns_completion_key) {
         this->stop.arm();
-        if (network) {
+        if (network && !try_network_setup("Network change IOCP wait", [&] {
             this->network = std::make_unique<EventWait>(port.value, network, callback_error, network_completion_key);
             this->network->arm();
-        }
-        if (profiles) {
+        })) network_changed = true; // Still perform the one initial reconciliation.
+        if (profiles) try_network_setup("Network profile IOCP wait", [&] {
             this->profiles = std::make_unique<EventWait>(port.value, profiles, callback_error, profile_completion_key);
             this->profiles->arm();
-        }
+        });
     }
     ~Impl() {
         input.cancel(); stop.cancel(); dns.cancel();
@@ -116,6 +117,10 @@ struct SocketNotifications::Impl {
 SocketNotifications::SocketNotifications(HANDLE input, HANDLE stop, ResolverApi resolver_api, HANDLE network, HANDLE profiles)
     : impl_(std::make_unique<Impl>(input, stop, resolver_api, network, profiles)) {}
 SocketNotifications::~SocketNotifications() = default;
+void SocketNotifications::disable_network_changes() noexcept {
+    impl_->network.reset(); // Joins the wait callback before destroying its context.
+    impl_->network_changed = false;
+}
 Resolver& SocketNotifications::resolver() { return impl_->resolver; }
 SocketNotifications::Registration::Registration(SocketNotifications& owner, Socket socket, short edge_interests) : owner_(owner) {
     if (edge_interests && !socket) throw std::runtime_error("Edge registration requires a socket");
@@ -259,7 +264,10 @@ void SocketNotifications::wait(DWORD milliseconds) {
     for (UINT32 i = 0; i < received; ++i) {
         const auto& completion = completions[i];
         if (!completion.lpCompletionKey) continue; // Wintun/stop thread-pool notification
-        if (completion.lpCompletionKey == network_completion_key) { state.network_changed = true; continue; }
+        if (completion.lpCompletionKey == network_completion_key) {
+            if (state.network) state.network_changed = true;
+            continue;
+        }
         if (completion.lpCompletionKey == profile_completion_key) { state.profiles_changed = true; continue; }
         if (completion.lpCompletionKey == dns_completion_key) { state.resolver.dispatch(); continue; }
         auto* node = reinterpret_cast<Node*>(completion.lpCompletionKey);

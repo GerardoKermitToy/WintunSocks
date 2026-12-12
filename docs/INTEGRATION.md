@@ -104,12 +104,32 @@ a warning; silent builds still emit nothing. An unavailable NetworkList snapshot
 also does not block startup, but disables runtime profile deletion because
 ownership cannot be established safely.
 
-Native failures in required Wintun session, IP configuration, route installation,
-notification/bridge resources and cancellation are still reported. `Completed`
-means mandatory setup and bridge initialization succeeded, not that all optional
-hardening succeeded or that the SOCKS server is reachable. Only routes created
-by this instance enter its cleanup journal; a pre-existing matching Wintun
-default is left unmanaged instead of aborting startup.
+Optional route lookups, interface/default-metric snapshots, occupied-subnet
+enumeration and network-change subscriptions report warnings rather than
+terminating the process. Independent subscriptions/settings are still attempted
+if one fails; working subscriptions remain active. A failed auxiliary network
+event can be detached without affecting socket IOCP or tearing down the tunnel.
+A metric scan uses available
+snapshots and falls back to the ordinary metric floor when none can be read.
+Subnet-conflict discovery is advisory; proxy and explicit bypass host addresses
+remain excluded from address selection.
+
+IP configuration and route-installation failures also keep the adapter/session
+alive. Setup is attempted again on native network changes, without a polling or
+retry timer. A preferred default is not installed before the required proxy and
+bypass exceptions exist. `Completed` remains unsignaled while required IP/routes
+are incomplete, then is published after setup and bridge initialization succeed.
+Optional snapshot/recovery errors do not retire a previously working socket path;
+a confirmed missing path still suspends new connections. Same-family SOCKS proxy
+and relay connections reuse the selected external source/interface without a
+redundant route lookup.
+
+Wintun creation/session failures, invalid configuration, DNS resolution failure,
+bridge/synchronization resource failure and process memory exhaustion can still
+prevent operation; cancellation is never suppressed. `Completed` does not mean
+that optional hardening succeeded or that the SOCKS server is reachable. Only
+routes created by this instance enter its cleanup journal; a pre-existing matching
+Wintun default is left unmanaged instead of aborting startup.
 
 ## Idle behavior
 
@@ -180,7 +200,9 @@ if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)))
 families but does not increase route priority. `--default-route` implies this
 setting. Selecting an interface does not create a route to an otherwise
 unreachable destination; the application's defaults provide the tunnel routes.
-All modes require a pre-existing route to the proxy, not to the tunneled targets.
+Forwarding requires an external path to the proxy, not to the tunneled targets.
+A missing startup proxy path keeps the process/adapter alive for event-driven
+recovery instead of terminating startup.
 
 IPv6 destinations may be global unicast or ULA. Link-local/scoped, multicast,
 loopback, IPv4-mapped addresses and IPv6 jumbograms are unsupported. SOCKS5 does
