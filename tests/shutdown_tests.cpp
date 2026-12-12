@@ -66,22 +66,25 @@ LocalMemory security_descriptor(const wchar_t* sddl) {
         ws::fail("Convert shutdown test security descriptor");
     return LocalMemory(descriptor, LocalFree);
 }
+LocalMemory object_security(HANDLE object) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const auto error = GetSecurityInfo(object, SE_KERNEL_OBJECT,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, nullptr, nullptr, &descriptor);
+    if (error) ws::fail("Read shutdown test object security", error);
+    return LocalMemory(descriptor, LocalFree);
+}
 LocalMemory event_security(const std::wstring& name) {
     Handle event(OpenEventW(READ_CONTROL, FALSE, name.c_str()), CloseHandle);
     if (!event) ws::fail("Open shutdown test event security");
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    const auto error = GetSecurityInfo(event.get(), SE_KERNEL_OBJECT,
-        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-        nullptr, nullptr, nullptr, nullptr, &descriptor);
-    if (error) ws::fail("Read shutdown test event security", error);
-    return LocalMemory(descriptor, LocalFree);
+    return object_security(event.get());
 }
 PACL descriptor_dacl(PSECURITY_DESCRIPTOR descriptor) {
     BOOL present = FALSE, defaulted = FALSE;
     PACL acl = nullptr;
     if (!GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted))
         ws::fail("Read shutdown test DACL");
-    check(present && acl, "control events have an explicit non-null DACL");
+    check(present && acl, "control objects have an explicit non-null DACL");
     return acl;
 }
 ws::Bytes well_known_sid(WELL_KNOWN_SID_TYPE type) {
@@ -136,26 +139,25 @@ public:
     DefaultDacl(const DefaultDacl&) = delete;
     DefaultDacl& operator=(const DefaultDacl&) = delete;
 };
-void check_control_event_security(const std::wstring& name) {
-    const auto descriptor = event_security(name);
-    const auto acl = descriptor_dacl(descriptor.get());
+void check_control_object_security(PSECURITY_DESCRIPTOR descriptor, DWORD full_access) {
+    const auto acl = descriptor_dacl(descriptor);
     auto system = well_known_sid(WinLocalSystemSid);
     auto administrators = well_known_sid(WinBuiltinAdministratorsSid);
     auto owner = well_known_sid(WinCreatorOwnerRightsSid);
-    check((allowed_mask(acl, system.data()) & EVENT_ALL_ACCESS) == EVENT_ALL_ACCESS,
-        "SYSTEM can fully access application-created control events");
-    check((allowed_mask(acl, administrators.data()) & EVENT_ALL_ACCESS) == EVENT_ALL_ACCESS,
-        "administrators can open and signal control events independently of the creator's default DACL");
-    check((allowed_mask(acl, owner.data()) & EVENT_ALL_ACCESS) == EVENT_ALL_ACCESS,
-        "the event owner retains control without depending on administrator membership");
+    check((allowed_mask(acl, system.data()) & full_access) == full_access,
+        "SYSTEM can fully access application-created control objects");
+    check((allowed_mask(acl, administrators.data()) & full_access) == full_access,
+        "administrators can fully access control objects independently of the creator's default DACL");
+    check((allowed_mask(acl, owner.data()) & full_access) == full_access,
+        "the object owner retains control without depending on administrator membership");
     for (DWORD i = 0; i < acl->AceCount; ++i) {
         void* entry = nullptr;
-        if (!GetAce(acl, i, &entry)) ws::fail("Read control event ACE");
+        if (!GetAce(acl, i, &entry)) ws::fail("Read control object ACE");
         auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
         const auto sid = &ace->SidStart;
         check(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceFlags == 0 &&
             (EqualSid(sid, system.data()) || EqualSid(sid, administrators.data()) || EqualSid(sid, owner.data())),
-            "control event permissions are limited to SYSTEM, administrators and the owner");
+            "control object permissions are limited to SYSTEM, administrators and the owner");
     }
 }
 void check_event_absent(const std::wstring& name) {
@@ -391,6 +393,55 @@ void test_instance_mutex() {
     check_event_absent(ws::shutdown_event_name(conflict_alias));
     check_event_absent(ws::completed_event_name(conflict_alias));
 }
+void test_instance_mutex_security() {
+    const auto alias = "mutex-security-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(ws::now_ms());
+    const auto name = L"Global\\WintunSocks.Instance." + ws::widen(alias);
+    // A service's default DACL may grant administrators read access but not
+    // mutex ownership/release rights. Retained handles must not block restart.
+    auto restricted = security_descriptor(L"D:P(A;;GA;;;SY)(A;;GR;;;BA)");
+    Handle retained(nullptr, CloseHandle);
+    std::wstring original;
+    {
+        ws::Shutdown owner(false);
+        {
+            DefaultDacl default_dacl(restricted.get());
+            owner.claim_adapter(alias);
+        }
+        Handle reader(OpenMutexW(READ_CONTROL, FALSE, name.c_str()), CloseHandle);
+        check(bool(reader), "inspect application-created instance mutex security");
+        const auto descriptor = object_security(reader.get());
+        check_control_object_security(descriptor.get(), MUTEX_ALL_ACCESS);
+        original = dacl_text(descriptor.get());
+        retained.reset(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE | READ_CONTROL, FALSE, name.c_str()));
+        check(bool(retained), "observer opens the mutex despite the creator's restrictive default DACL");
+        check(child_claim(alias) == 1, "explicit mutex permissions do not allow a second owner");
+    }
+    check(child_claim(alias) == 0, "a retained application-created mutex permits restart after normal cleanup");
+    check(child_claim(alias, true) == 0 && child_claim(alias) == 0,
+        "a retained application-created mutex permits restart after owner abandonment");
+    check(dacl_text(object_security(retained.get()).get()) == original,
+        "restart and cleanup preserve a retained application-created mutex's DACL");
+    retained.reset();
+    {
+        // Creation attributes must not broaden an observer's existing mutex.
+        auto descriptor = security_descriptor(L"D:P(A;;GA;;;OW)");
+        SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor.get(), FALSE};
+        Handle private_mutex(CreateMutexExW(&attributes, name.c_str(), 0, MUTEX_ALL_ACCESS), CloseHandle);
+        check(bool(private_mutex), "observer pre-creates an unowned mutex with a private DACL");
+        const auto private_dacl = dacl_text(object_security(private_mutex.get()).get());
+        {
+            ws::Shutdown owner(false);
+            owner.claim_adapter(alias);
+            check(dacl_text(object_security(private_mutex.get()).get()) == private_dacl,
+                "claim leaves a pre-created mutex's DACL unchanged");
+        }
+        check(dacl_text(object_security(private_mutex.get()).get()) == private_dacl,
+            "cleanup leaves a pre-created mutex's DACL unchanged");
+    }
+    Handle absent(OpenMutexW(SYNCHRONIZE, FALSE, name.c_str()), CloseHandle);
+    const auto error = GetLastError();
+    check(!absent && error == ERROR_FILE_NOT_FOUND, "instance mutex disappears after the last observer closes");
+}
 void test_control_event_security() {
     const auto alias = "security-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(ws::now_ms());
     const auto stop_name = ws::shutdown_event_name(alias), completed_name = ws::completed_event_name(alias);
@@ -403,8 +454,8 @@ void test_control_event_security() {
             DefaultDacl default_dacl(restricted.get());
             stop.claim_adapter(alias);
         }
-        check_control_event_security(stop_name);
-        check_control_event_security(completed_name);
+        check_control_object_security(event_security(stop_name).get(), EVENT_ALL_ACCESS);
+        check_control_object_security(event_security(completed_name).get(), EVENT_ALL_ACCESS);
         Handle writer(OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, stop_name.c_str()), CloseHandle);
         Handle observer(OpenEventW(SYNCHRONIZE, FALSE, completed_name.c_str()), CloseHandle);
         check(writer && observer, "controller opens control events despite the creator's restrictive default DACL");
@@ -515,6 +566,7 @@ int main(int argc, char** argv) {
         test_named_event();
         test_completed_event();
         test_instance_mutex();
+        test_instance_mutex_security();
         test_control_event_security();
         {
             ws::Shutdown stop(false);

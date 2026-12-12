@@ -1,6 +1,6 @@
 # Test report
 
-Checks were performed locally on Windows 11 x64 on 2026-12-07–2026-12-11.
+Checks were performed locally on Windows 11 x64 on 2026-12-07–2026-12-12.
 
 By default, this version requires an **explicit source IP bind**: the Wintun
 IPv4 address and optional IPv6 address have `SkipAsSource=true`.
@@ -11,6 +11,36 @@ proxy, and likewise sets `SkipAsSource=false`. The sections "Mandatory IP bindin
 new modes are documented separately. The current version assigns addresses with
 host prefixes `/32` and `/128`. The old `/24` and `/64` prefixes in the records
 below belong to historical runs.
+
+## Restart-safe instance-mutex permissions (2026-12-12)
+
+New application-created instance mutexes now share the protected DACL policy
+of named control events: full access only for SYSTEM, built-in Administrators
+and the object owner, independently of the creator's default DACL. The handle
+still requests only `SYNCHRONIZE | MUTEX_MODIFY_STATE`; the zero-time ownership
+check, duplicate rejection and abandoned-mutex recovery are unchanged. Unnamed
+internal events still use the default DACL. Existing mutex/event permissions
+are never rewritten, including restrictive mutexes retained from older builds;
+such objects must already grant the required access or have all handles closed
+before the updated application recreates them.
+
+The new shutdown regression temporarily sets only the test process's default
+DACL to SYSTEM full access and Administrators read-only. Against the original
+mutex implementation it failed because the resulting mutex lacked full
+administrator access. It checks all three intended grants and absence of other
+identity grants, reopening the mutex, duplicate rejection, cross-process
+restart with a retained handle after normal cleanup and abandonment, unchanged
+DACLs on reuse, preservation of a private observer-created mutex and deletion
+after the last handle closes. Existing event-security regressions use the same
+DACL inspection helper.
+
+Both applications and all test targets rebuilt without compiler/linker warnings
+or errors in Release and Debug. Each configuration passed **10/10 CTest suites**
+(26.06 s and 27.15 s), including the new shutdown regression; `git diff --check`
+was clean. Logs: `build/mutex-dacl-20261212-160709-0f61a8b6/`.
+Verification used the current elevated administrator token; no new SYSTEM-account
+process was launched. No Wintun adapter was created, no routes were changed and
+no live tunnel suite was run.
 
 ## SYSTEM-to-administrator event control (2026-12-11)
 

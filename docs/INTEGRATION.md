@@ -76,6 +76,14 @@ before DNS, stale-profile cleanup or adapter creation, and holds ownership
 through all cleanup. A duplicate is rejected with exit code `1` before changing
 an active instance's events. Mutex ownership, not existence of an observer's
 handle, identifies an active run. An unowned or abandoned mutex is reusable.
+New application-created mutexes use an explicit protected DACL granting full
+access only to SYSTEM, the built-in Administrators group and the object owner.
+A service's restrictive default DACL therefore cannot prevent an administrator
+from restarting while an observer retains the released or abandoned mutex.
+Existing mutex DACLs are not rewritten: pre-created mutexes (including ones
+retained from older versions) must already allow the launching account
+`SYNCHRONIZE | MUTEX_MODIFY_STATE` access.
+
 With a free lock, adapter setup calls `WintunCreateAdapter` directly, without an
 application-side GUID lookup, hardware-ID validation or driver-session probe.
 If creation fails, it removes the same-name Wintun using the existing Wintun

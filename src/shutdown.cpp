@@ -12,21 +12,24 @@ constexpr wchar_t window_class[] = L"WintunSocks.Shutdown";
 constexpr UINT finish_message = WM_APP + 1;
 constexpr DWORD cleanup_budget_ms = 4000;
 std::atomic<uint64_t> cleanup_deadline = 0;
+std::unique_ptr<void, decltype(&LocalFree)> control_object_security(bool named) {
+    // A SYSTEM/service default DACL may block another administrator's restart
+    // through a retained mutex, or prevent signaling control events. Grant full
+    // access only to SYSTEM, Administrators and the owner for new named objects.
+    // Windows ignores creation attributes for existing objects; keep their DACLs.
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (named && !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+        fail("Create shutdown control object security descriptor");
+    return {descriptor, LocalFree};
+}
 class Event {
     HANDLE handle_ = nullptr;
     bool existing_ = false;
 public:
     explicit Event(const wchar_t* name = nullptr) {
-        // SYSTEM/service default DACLs need not let another administrator set
-        // the event. Give only SYSTEM, Administrators and the owner full access
-        // to newly created named events. Windows ignores these attributes for
-        // existing events, preserving observer-chosen permissions on reuse.
-        PSECURITY_DESCRIPTOR descriptor = nullptr;
-        if (name && !ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
-            fail("Create shutdown event security descriptor");
-        std::unique_ptr<void, decltype(&LocalFree)> security(descriptor, LocalFree);
-        SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+        const auto security = control_object_security(name != nullptr);
+        SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), security.get(), FALSE};
         // Request only reset/signal/wait rights, including for pre-created events.
         handle_ = CreateEventExW(name ? &attributes : nullptr, name, CREATE_EVENT_MANUAL_RESET,
             EVENT_MODIFY_STATE | SYNCHRONIZE);
@@ -50,7 +53,9 @@ public:
         auto alias = std::string(adapter_alias);
         for (auto& c : alias) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         const auto name = L"Global\\WintunSocks.Instance." + widen(alias);
-        handle_ = CreateMutexExW(nullptr, name.c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
+        const auto security = control_object_security(true);
+        SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), security.get(), FALSE};
+        handle_ = CreateMutexExW(&attributes, name.c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
         if (!handle_) fail("CreateMutex(adapter instance)");
         const auto result = WaitForSingleObject(handle_, 0);
         if (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED) return;
